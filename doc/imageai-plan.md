@@ -176,3 +176,27 @@ SDK 发次版本（当前各仓库 pin `sdk-v1.4.0`，本方案落到 `sdk-v1.5.
   立即切 ncnn Vulkan，避免把 ARM64 拖到 P2 才发现。
 - **模型许可与商用冲突**：选型前先过许可表，NC 权重一律外挂。
 - **主观质量争议**：所有算子都必须能在 `COMPARE` 里 A/B，否则不进入 P0。
+
+## 11. 实现现状
+
+已完成（本仓库 + `image-plugin-sdk`）：
+
+| 位置 | 内容 |
+|---|---|
+| `image-plugin-sdk` 的 `types.h` / `configs.h` / `ai.h` | SDK 1.5.0：`IVP_OP_AI_*`(11..17)、`IVP_OP_QUERY_MODELS`(18)、对应 `IVP_CAP_*`、`IvpAiConfig`(100 B)、`IvpQueryModelsConfig`(16 B)、模型清单 blob（header 48 B + record 440 B）；协议版本与插件 ABI 版本均未变 |
+| `src/imageai_plugin_entry.cpp` | `ivPluginGetApiV1`、AI 与查询分发、perf 计时；保留位 opcode 显式回 `IVP_STATUS_UNSUPPORTED` |
+| `src/ai_ops.cpp` | 配置校验、`ResolveScale`、`ResolveOverlap` 夹取、边缘复制 padding + 裁边 |
+| `src/model_registry.cpp` | `models.conf` 解析、可用性判定、清单序列化（超容量按整条记录丢弃） |
+| `src/perf_registry.cpp` | `IVP_OP_QUERY_PERF` 聚合快照 |
+| `src/backend_null.cpp` | P0 后端占位：无引擎时回 `IVP_STATUS_NOT_AVAILABLE`，能力位为 0 |
+| `tests/ai_core_test.cpp` | 清单解析/序列化、padding 与裁边几何、perf 聚合、配置校验 |
+
+与原计划的两处偏差，均为实现时定下的简化，后续不再回改：
+
+1. 模型清单用 `models/models.conf`（INI）而不是每模型一份 `manifest.json`：沙箱进程不引入
+   JSON 依赖，且键值格式可忽略未知键、向前兼容。若确需 JSON 清单，P1 再作为附加文件出现，
+   `models.conf` 始终是唯一入口。
+2. `IvpAiConfig` 不带独立 `op` 字段：算子由 opcode 表达，配置里再写一份会产生两处真源。
+
+P0 剩余：ONNX Runtime 后端（`AiBackend` 的唯一实现）、宿主侧分块与 job、ImageViewer 侧
+`imageplugin_client` 的 AI 包装与 `plugins.conf` 的 AI 名称表。

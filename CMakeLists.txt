@@ -1,0 +1,129 @@
+cmake_minimum_required(VERSION 3.16)
+
+project(imageai-plugin VERSION 0.1.0 LANGUAGES C CXX)
+
+# AI image plugin for ImageViewer: inference-based super-resolution, restoration
+# and denoising, loaded out-of-process by ivplugin-host. The contract lives in
+# image-plugin-sdk (a git submodule) and this repository implements it; nothing
+# here is linked into ImageViewer, and ImageViewer's portable package carries
+# neither this library nor its models.
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(UNIX)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
+
+if(MSVC)
+    # Match ImageViewer's static CRT: the plugin is shipped as a portable
+    # download and must not depend on an app-local MSVCP/VCRUNTIME.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_compile_options(/utf-8 /W4)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+endif()
+
+# --- Contract (image-plugin-sdk) ---------------------------------------------
+# The submodule is the single declaration site for the plugin ABI, the opcode
+# and config space and the AI model manifest. IMAGEAI_SDK_DIR exists so a local
+# SDK commit that this plugin needs can be built against before it is pushed.
+set(IMAGEAI_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/image-plugin-sdk"
+    CACHE PATH "image-plugin-sdk checkout to build against")
+if(NOT EXISTS "${IMAGEAI_SDK_DIR}/include/imageplugin/plugin.h")
+    message(FATAL_ERROR
+        "image-plugin-sdk is missing at ${IMAGEAI_SDK_DIR}.\n"
+        "Run: git submodule update --init --recursive\n"
+        "or pass -DIMAGEAI_SDK_DIR=<path to an image-plugin-sdk checkout>")
+endif()
+add_subdirectory(${IMAGEAI_SDK_DIR} ${CMAKE_CURRENT_BINARY_DIR}/image-plugin-sdk
+    EXCLUDE_FROM_ALL)
+
+# --- Core (no OS plugin entry, unit-testable) --------------------------------
+# Kept separate from the shared library so the registry, the tiling math and the
+# perf snapshot can be tested headlessly, without a sandbox and without a GPU.
+add_library(imageai_core STATIC
+    src/ai_ops.cpp
+    src/backend_null.cpp
+    src/model_registry.cpp
+    src/perf_registry.cpp
+    src/plugin_paths.cpp
+)
+target_include_directories(imageai_core PUBLIC src)
+target_link_libraries(imageai_core PUBLIC ImagePluginSdk)
+if(UNIX)
+    target_link_libraries(imageai_core PUBLIC ${CMAKE_DL_LIBS})
+endif()
+
+# --- Out-of-process plugin shared library (ABI v1, SDK 1.5.0) ----------------
+add_library(imageai_plugin SHARED
+    src/imageai_plugin_entry.cpp
+)
+target_compile_definitions(imageai_plugin PRIVATE
+    IVP_PLUGIN_BUILD
+    IMAGEAI_PLUGIN_VERSION="${PROJECT_VERSION}")
+target_link_libraries(imageai_plugin PRIVATE imageai_core)
+set_target_properties(imageai_plugin PROPERTIES OUTPUT_NAME "imageai_plugin")
+
+# --- Headless unit tests ----------------------------------------------------
+option(IMAGEAI_BUILD_TESTS "Build the headless unit tests" ON)
+if(IMAGEAI_BUILD_TESTS)
+    enable_testing()
+    add_executable(imageai_core_test tests/ai_core_test.cpp)
+    target_link_libraries(imageai_core_test PRIVATE imageai_core)
+    add_test(NAME imageai_core_test COMMAND imageai_core_test)
+endif()
+
+# --- Release bundle ---------------------------------------------------------
+# Published from this repository alone: ImageViewer's green package deliberately
+# carries no plugin, no license and no weights, so nothing here is copied into it
+# and nothing here depends on the app repository.
+if(WIN32)
+    set(IMAGEAI_PACKAGE_PLATFORM "windows")
+    if(CMAKE_GENERATOR_PLATFORM MATCHES "ARM64")
+        set(IMAGEAI_PACKAGE_ARCH "win-arm64")
+    else()
+        set(IMAGEAI_PACKAGE_ARCH "win-x64")
+    endif()
+elseif(APPLE)
+    set(IMAGEAI_PACKAGE_PLATFORM "macos")
+    if(CMAKE_OSX_ARCHITECTURES)
+        list(LENGTH CMAKE_OSX_ARCHITECTURES IMAGEAI_OSX_ARCH_COUNT)
+        if(IMAGEAI_OSX_ARCH_COUNT GREATER 1)
+            message(FATAL_ERROR
+                "macOS packaging supports one architecture at a time: build "
+                "arm64 and x86_64 separately instead of "
+                "CMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}")
+        endif()
+        set(IMAGEAI_OSX_ARCH "${CMAKE_OSX_ARCHITECTURES}")
+    else()
+        set(IMAGEAI_OSX_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
+    endif()
+    string(TOLOWER "${IMAGEAI_OSX_ARCH}" IMAGEAI_OSX_ARCH_LOWER)
+    if(IMAGEAI_OSX_ARCH_LOWER MATCHES "^(arm64|aarch64)$")
+        set(IMAGEAI_PACKAGE_ARCH "macos-arm64")
+    else()
+        set(IMAGEAI_PACKAGE_ARCH "macos-x64")
+    endif()
+else()
+    set(IMAGEAI_PACKAGE_PLATFORM "linux")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|ARM64)$")
+        set(IMAGEAI_PACKAGE_ARCH "linux-arm64")
+    else()
+        set(IMAGEAI_PACKAGE_ARCH "linux-x64")
+    endif()
+endif()
+set(IMAGEAI_PACKAGE_NAME "imageai-plugin-${IMAGEAI_PACKAGE_ARCH}-${PROJECT_VERSION}")
+
+add_custom_target(package_imageai_plugin
+    COMMAND ${CMAKE_COMMAND}
+        "-DPLUGIN_FILE=$<TARGET_FILE:imageai_plugin>"
+        "-DPLATFORM=${IMAGEAI_PACKAGE_PLATFORM}"
+        "-DOUTPUT_ROOT=${CMAKE_BINARY_DIR}/dist"
+        "-DPACKAGE_NAME=${IMAGEAI_PACKAGE_NAME}"
+        "-DVERSION=${PROJECT_VERSION}"
+        "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/package.cmake"
+    DEPENDS imageai_plugin
+    COMMENT "Package the imageai plugin release bundle"
+    VERBATIM)

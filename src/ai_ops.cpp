@@ -1,0 +1,168 @@
+#include "ai_ops.h"
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+namespace ImageAI {
+namespace {
+
+// Edge replication. Clamped coordinates are what keeps the padded tile free of
+// the artificial border a zero-fill would introduce: an inference model reads a
+// black frame as real content and rings the tile with halos.
+void PadRgba(const uint8_t* source, int width, int height, int sourceStride,
+    uint8_t* destination, int paddedWidth, int paddedHeight, int padding)
+{
+    for (int y = 0; y < paddedHeight; ++y)
+    {
+        const int sourceY = std::clamp(y - padding, 0, height - 1);
+        const uint8_t* sourceRow = source + static_cast<std::size_t>(sourceY) * sourceStride;
+        uint8_t* destinationRow = destination + static_cast<std::size_t>(y) * paddedWidth * 4;
+        for (int x = 0; x < paddedWidth; ++x)
+        {
+            const int sourceX = std::clamp(x - padding, 0, width - 1);
+            std::memcpy(destinationRow + static_cast<std::size_t>(x) * 4,
+                sourceRow + static_cast<std::size_t>(sourceX) * 4, 4);
+        }
+    }
+}
+
+void CropRgba(const uint8_t* source, int sourceStride, int left, int top,
+    int width, int height, uint8_t* destination, int destinationStride)
+{
+    for (int y = 0; y < height; ++y)
+    {
+        const uint8_t* sourceRow = source +
+            static_cast<std::size_t>(top + y) * sourceStride +
+            static_cast<std::size_t>(left) * 4;
+        std::memcpy(destination + static_cast<std::size_t>(y) * destinationStride,
+            sourceRow, static_cast<std::size_t>(width) * 4);
+    }
+}
+
+} // namespace
+
+IvpStatus ParseAiConfig(const IvpConfigBlob& blob, IvpAiConfig& config,
+    std::string& error)
+{
+    if (blob.kind != IVP_CONFIG_AI || blob.data == nullptr ||
+        blob.size < sizeof(IvpAiConfig))
+    {
+        error = "AI op requires an IvpAiConfig";
+        return IVP_STATUS_INVALID_ARGUMENT;
+    }
+    std::memcpy(&config, blob.data, sizeof(config));
+    if (config.struct_size < sizeof(IvpAiConfig))
+    {
+        error = "IvpAiConfig.struct_size is too small";
+        return IVP_STATUS_INVALID_ARGUMENT;
+    }
+    if (config.enabled == 0)
+    {
+        error = "IvpAiConfig.enabled is 0";
+        return IVP_STATUS_INVALID_ARGUMENT;
+    }
+    return IVP_STATUS_OK;
+}
+
+int ResolveScale(uint32_t opcode, const IvpAiConfig& config, const ModelSpec& model,
+    std::string& error)
+{
+    if (opcode != IVP_OP_AI_SUPERRES)
+        return 1;
+    const int scale = config.scale > 0 ? config.scale : model.scale;
+    if (scale < 1)
+    {
+        error = "model does not define an upscale factor";
+        return 0;
+    }
+    if (model.scale > 0 && scale != model.scale)
+    {
+        error = "requested scale does not match the model";
+        return 0;
+    }
+    return scale;
+}
+
+uint32_t ResolveOverlap(const IvpAiConfig& config, const ModelSpec& model,
+    int width, int height)
+{
+    uint32_t overlap = config.overlap > 0 ? static_cast<uint32_t>(config.overlap)
+                                          : model.overlap;
+    // A tile needs interior pixels to crop back to; anything else would make the
+    // padded buffer grow without changing the result.
+    const int limit = (std::min(width, height) - 1) / 2;
+    if (limit <= 0)
+        return 0;
+    if (overlap > static_cast<uint32_t>(limit))
+        overlap = static_cast<uint32_t>(limit);
+    return overlap;
+}
+
+IvpStatus RunTile(uint32_t opcode, const IvpAiConfig& config, const ModelSpec& model,
+    AiBackend& backend, const uint8_t* input, int width, int height,
+    int inputStride, uint8_t* output, int outputStride, std::string& error)
+{
+    if (input == nullptr || output == nullptr || width <= 0 || height <= 0)
+    {
+        error = "AI op requires a non-empty input and output";
+        return IVP_STATUS_INVALID_ARGUMENT;
+    }
+    if (inputStride < width * 4)
+    {
+        error = "input stride is smaller than the row";
+        return IVP_STATUS_INVALID_ARGUMENT;
+    }
+
+    const int scale = ResolveScale(opcode, config, model, error);
+    if (scale <= 0)
+        return IVP_STATUS_INVALID_ARGUMENT;
+
+    const int targetWidth = width * scale;
+    const int targetHeight = height * scale;
+    if (outputStride < targetWidth * 4)
+    {
+        error = "output stride is smaller than the row";
+        return IVP_STATUS_INVALID_ARGUMENT;
+    }
+
+    const int padding = static_cast<int>(ResolveOverlap(config, model, width, height));
+    const int paddedWidth = width + padding * 2;
+    const int paddedHeight = height + padding * 2;
+
+    std::vector<uint8_t> paddedInput(
+        static_cast<std::size_t>(paddedWidth) * paddedHeight * 4);
+    PadRgba(input, width, height, inputStride, paddedInput.data(),
+        paddedWidth, paddedHeight, padding);
+
+    // The engine writes the whole padded result; cropping afterwards is cheaper
+    // and safer than asking every backend to honour a crop rectangle.
+    std::vector<uint8_t> paddedOutput(
+        static_cast<std::size_t>(paddedWidth) * scale * paddedHeight * scale * 4);
+
+    TileRequest request;
+    request.opcode = opcode;
+    request.in = paddedInput.data();
+    request.inWidth = paddedWidth;
+    request.inHeight = paddedHeight;
+    request.inStride = paddedWidth * 4;
+    request.out = paddedOutput.data();
+    request.outWidth = paddedWidth * scale;
+    request.outHeight = paddedHeight * scale;
+    request.outStride = paddedWidth * scale * 4;
+    request.scale = scale;
+    request.backend = config.backend;
+    request.precision = config.precision;
+    request.modelId = model.id;
+
+    const IvpStatus status = backend.Run(request, error);
+    if (status != IVP_STATUS_OK)
+        return status;
+
+    CropRgba(paddedOutput.data(), paddedWidth * scale * 4,
+        padding * scale, padding * scale, targetWidth, targetHeight,
+        output, outputStride);
+    return IVP_STATUS_OK;
+}
+
+} // namespace ImageAI

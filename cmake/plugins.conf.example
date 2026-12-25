@@ -1,0 +1,17 @@
+; imageai plugin entry for ImageViewer's <app>/plugins/plugins.conf
+;
+; This file is an example, not an active manifest: copy the [imageai] section
+; into the app's plugins.conf (merge, do not overwrite) and fix the paths.
+;
+; Opcodes are written numerically because the client's op name table predates
+; the IVP_OP_AI_* family (11=superres, 12=restore, 13=denoise). Numeric entries
+; 1..31 are accepted by the manifest parser, so the section works unchanged; the
+; names can be spelled out once the client learns them.
+
+[imageai]
+path=plugins/imageai/imageai_plugin.dll
+sandbox=ivplugin-host.exe
+priority=10
+op.11=30
+op.12=20
+op.13=20

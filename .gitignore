@@ -1,0 +1,19 @@
+# build trees
+build/
+build-*/
+out/
+
+# release bundles
+dist/
+*.zip
+
+# local test material
+models/
+resource/outImage/
+
+# editor / tooling
+.vs/
+.vscode/
+*.user
+*.suo
+app_debug.log

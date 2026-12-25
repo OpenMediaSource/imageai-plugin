@@ -1,0 +1,49 @@
+; Model manifest for imageai-plugin.
+;
+; Install as <plugin dir>/models/models.conf with the weight files beside it, or
+; point IMAGEAI_MODELS_DIR at a directory that holds both. The plugin reads this
+; file once at create() and answers IVP_OP_QUERY_MODELS from it, so deleting a
+; model here is enough to stop offering it.
+;
+; Format is INI-like: one [id] section per model, `key = value`, `;` and `#`
+; start comments. Unknown keys are ignored so a newer manifest still loads in an
+; older plugin.
+;
+;   ops        superres,restore,denoise,matting,inpaint,segment,caption
+;   backends   cpu,dml,coreml,vulkan  (the providers this model file was exported for)
+;   scale      upscale factor; omit or 0 for a 1:1 model
+;   tile       recommended tile edge in pixels
+;   overlap    recommended padding per side; must cover the model's receptive field
+;   vram_mb    the plugin's own estimate at the default tile size
+;   weights    path relative to this file
+;   sha256     lowercase hex of the weight file (informational in P0)
+
+; --- example: 4x super-resolution ---
+;[real-esrgan-x4plus]
+;name = Real-ESRGAN x4plus
+;version = 1.0.0
+;ops = superres
+;backends = dml,cpu
+;scale = 4
+;tile = 256
+;overlap = 16
+;min_width = 16
+;min_height = 16
+;max_width = 0
+;max_height = 0
+;vram_mb = 1024
+;weights = real-esrgan-x4plus.onnx
+;sha256 = 0000000000000000000000000000000000000000000000000000000000000000
+;license = BSD-3-Clause
+
+; --- example: 1:1 denoise ---
+;[scunet-color]
+;name = SCUNet color denoise
+;version = 1.0.0
+;ops = denoise
+;backends = cpu
+;tile = 256
+;overlap = 32
+;vram_mb = 4096
+;weights = scunet-color.onnx
+;license = Apache-2.0

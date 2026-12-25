@@ -198,5 +198,52 @@ SDK 发次版本（当前各仓库 pin `sdk-v1.4.0`，本方案落到 `sdk-v1.5.
    `models.conf` 始终是唯一入口。
 2. `IvpAiConfig` 不带独立 `op` 字段：算子由 opcode 表达，配置里再写一份会产生两处真源。
 
-P0 剩余：ONNX Runtime 后端（`AiBackend` 的唯一实现）、宿主侧分块与 job、ImageViewer 侧
-`imageplugin_client` 的 AI 包装与 `plugins.conf` 的 AI 名称表。
+P0 剩余（契约与骨架之后的部分）已在同一轮里补齐，明细见下节。
+
+## 12. P0 落地明细
+
+### 12.1 插件侧（本仓库）
+
+| 文件 | 内容 |
+|---|---|
+| `tools/fetch_onnxruntime.ps1` | 从 NuGet CDN 取 `microsoft.ml.onnxruntime`（默认 1.20.1），解包 `runtimes/<platform>/native/*` 与 `build/native/include/*.h` 到 `third_party/onnxruntime`（git-ignored）。不走 GitHub release 资产：`release-assets.githubusercontent.com` 在部分网络下被拒，NuGet 无 token、URL 稳定，CI 与全新 clone 都能用 |
+| `src/backend_ort.cpp` | `AiBackend` 的 ORT 实现：`ORT_API_MANUAL_INIT` 动态加载（`$IMAGEAI_ORT_LIBRARY` → 模块目录 → 系统搜索），`call_once` 缓存失败原因；`Ort::Env` + 每权重文件一个 `Session` 的 2 槽 LRU；`RGBA8 → float NCHW RGB`（丢 alpha，推理后按最近邻回贴）；非 CPU 后端与 FP16 显式回 `IVP_STATUS_UNSUPPORTED`，不静默降级；输出形状不符按模型实际尺寸报错，不裁剪不拉伸 |
+| `src/ai_backend.h` / `src/ai_ops.cpp` | `TileRequest.weights`（会话缓存键用真实路径，不用 modelId）；`ResolveOverlap` 语义收紧：`<0` = 调用方已提供真实 halo、不再 padding，`0` = 用模型建议值，`>0` = 该值（仍夹到 `min(w,h)/2` 以内） |
+| `src/backend_null.cpp` | 整体 `#ifndef IMAGEAI_WITH_ORT`，保证 `CreateAiBackend()` 在两种构建里都只有一处定义 |
+| `src/plugin_paths.*` | `ModuleFileDirectory()` 提升为公开接口：推理运行库优先在本模块目录查找 |
+| `CMakeLists.txt` | `IMAGEAI_ORT_DIR` 探测 → `IMAGEAI_WITH_ORT`；开启时编 `backend_ort.cpp`、加 `IMAGEAI_WITH_ORT=1` 与私有 include，并把运行库 POST_BUILD 暂存到 `$<TARGET_FILE_DIR>`（沙箱工作目录任意，必须靠"模块目录优先"命中）；测试目标同法暂存 |
+| `cmake/package.cmake` | `IMAGEAI_RUNTIME_FILE` 入包并写入 `SHA256SUMS.txt`；缺运行库时 FATAL，避免发出"能装但每次调用都 NOT_AVAILABLE"的包 |
+| `tools/make_test_model.py` | 生成 2x nearest `Resize` 的 ONNX（约 400 B）与配套 `models.conf` 到 `tests/models`（git-ignored）；`asymmetric + floor` 保证是精确像素复制，缓存/裁边错位会直接表现为像素不等，而不是"看起来有点糊" |
+| `tools/ai_smoke.cpp` | 走插件 ABI（`ivPluginGetApiV1` → `create` → `invoke`）的端到端冒烟：校验 ABI/能力位、打印模型清单、按宿主语义做"带真实 halo 的两块拼接 vs 整图一次过"逐字节比对 |
+| `tests/ai_core_test.cpp` | 新增 `TestOrtAcceptance()`：有引擎且有模型时跑真实推理，校验单块 8x8→16x16 与其后 24x18 的分块无缝；缺引擎或模型时打印跳过原因，不当失败 |
+
+### 12.2 宿主侧（ImageViewer）
+
+| 文件 | 内容 |
+|---|---|
+| `ImageViewApp/plugins/ivplugin-client/include/imageplugin_client.h` | `AiParams`、`AiModelInfo`，以及 `AiSuperres` / `AiDenoise` / `QueryAiModels` |
+| `.../src/imageplugin_client.cpp` | `FillAiConfig`（`tile_size` 固定 0，tiling 归调用方）、`InvokeAiTile`、清单 blob 按 `header.record_size` 步进解析（前向兼容）；`SelectHostForQuery` 由 `SelectHostForPerf` 抽出，错误文案保持不变 |
+| `.../src/plugin_manifest.cpp` | opcode 名称表增加 `ai_superres` / `ai_restore` / `ai_denoise` / `ai_matting` / `ai_inpaint` / `ai_segment` / `ai_caption` / `query_models`，`op.<name>` 可写 AI 名 |
+| `ImageViewApp/app/ai_job.h` / `ai_job.cpp` | 每图 AI worker：8 位源校验、插件与 opcode 门控、RGBA 化、scale 未知时查清单取模型倍率、尺寸/内存上限、逐块"取真实 halo → 调用 → 只贴内部区域"、进度与取消、按需格式转换后写盘；`AiModelCatalog` 在后台线程取清单，避免 UI 线程阻塞沙箱往返 |
+| `ImageViewApp/app/ai_window.h` / `ai_window.cpp` | Operation 面板：算子、模型（不可用置灰并显示原因与许可）、倍率、块尺寸/重叠（实时显示块数）、后端、格式与目录；插件不可用时红字给出 `LastError()` 与安装提示 |
+| `ImageViewApp/app/image_loader.h` | `ImageContext` 增 AI 字段与 `AiModelCatalog` |
+| `ImageViewApp/app/image_window.cpp` | `Operation > AI` 子菜单（未就绪时显示原因并置灰）、面板渲染、job 轮询收尾的 toast |
+| `ImageViewApp/res/i18n_zh_CN.lang` | 新增 AI 相关中文条目 |
+
+### 12.3 验证记录
+
+| 项 | 命令 | 结果 |
+|---|---|---|
+| 插件构建（含 ORT） | `cmake --build build-win-x64 --config Release` | `imageai_plugin.dll` 304 KB + 暂存 `onnxruntime.dll`，无警告 |
+| 插件测试 | `ctest --test-dir build-win-x64 -C Release` | 2/2 通过（`imageai_core_test` 含真实推理、`imageai_smoke`） |
+| 插件 ABI 冒烟 | `imageai_smoke <dll> --models tests/models` | `caps 0x00021e00`；模型 `installed available`；分块结果与整图一次过逐字节相同 |
+| 宿主 client | `ctest --test-dir build-ai -C Release`（ivplugin-client 单仓） | 3/3 通过 |
+| 宿主 App | `cmake --build build-release --target ImageViewApp`（MinGW，Release） | 通过，AI 面板与菜单门控编入 |
+| 宿主全链路 | client → `ivplugin-host` 沙箱 → 插件 → ORT，32x24 两块拼接 | `caps 0x00021e00`、`model tile-up2x usable=1`、64x48 无接缝 |
+
+已知遗留（P1 处理）：
+
+1. `IVP_OP_AI_DENOISE` 只有接口与后端路径，尚无随仓库发布的去噪权重；真实去噪质量需装权重后测。
+2. 后端只有 ORT CPU EP；DirectML、Core ML、Vulkan 仍为 `IVP_AI_BACKEND_*` 里的占位，`Resolve*` 时会显式回 `UNSUPPORTED`。
+3. 分块尺寸/重叠是宿主手工参数，未做显存自适应（P1 按 `IvpAiModelInfo.vramBytes` 推算）。
+4. 批量 AI 模式（`batch_ai.cpp`）未做；当前只覆盖单图 `Operation > AI`。

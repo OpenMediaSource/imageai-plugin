@@ -17,10 +17,11 @@ model that crashes the sandbox cannot take the viewer down with it.
 | Contract (`IVP_OP_AI_*`, `IvpAiConfig`, `IVP_OP_QUERY_MODELS`, `ai.h`) | implemented, `sdk-v1.5.0` |
 | Plugin ABI entry, dispatch, model manifest, perf snapshot | implemented |
 | Tile padding / crop / alpha handling | implemented and unit tested |
-| Inference backend | **not yet**: `backend_null.cpp` answers `IVP_STATUS_NOT_AVAILABLE` |
+| Inference backend | ONNX Runtime CPU EP (`src/backend_ort.cpp`); DirectML/Core ML/Vulkan are reported as unsupported |
 | Matting / inpaint / segment / caption | reserved, not advertised |
 
-Until an engine is linked the plugin is deliberately inert: it advertises zero
+A build without the runtime (`third_party/onnxruntime` missing) links
+`backend_null.cpp` instead and stays deliberately inert: it advertises zero
 supported backends, so `IVP_OP_QUERY_MODELS` reports every model as unavailable
 with a reason and the host never offers an AI action that cannot run.
 
@@ -31,16 +32,20 @@ CMakeLists.txt              core static library + plugin shared library + tests 
 src/
   imageai_plugin_entry.cpp  ivPluginGetApiV1, dispatch, query opcodes, timing
   ai_backend.h              the inference seam (exactly one implementation is linked)
-  backend_null.cpp          the "no engine" backend used by P0
+  backend_null.cpp          the "no engine" backend (compiled only without ONNX Runtime)
+  backend_ort.cpp           ONNX Runtime CPU backend: loader, session LRU, RGBA<->tensor
   ai_ops.h/.cpp             config validation and one tile: pad -> run -> crop
   model_registry.h/.cpp     models.conf parsing and the IVP_OP_QUERY_MODELS blob
   perf_registry.h/.cpp      IVP_OP_QUERY_PERF aggregates
-  plugin_paths.h/.cpp       where models.conf lives
-tests/ai_core_test.cpp      headless tests: manifest, tiling, perf
+  plugin_paths.h/.cpp       where models.conf and the runtime library live
+tests/ai_core_test.cpp      headless tests: manifest, tiling, perf, real inference
+tools/fetch_onnxruntime.ps1 fetch the ONNX Runtime distribution from NuGet
+tools/make_test_model.py    generate the tiny 2x ONNX fixture used by the tests
+tools/ai_smoke.cpp          end-to-end check of the built library through the plugin ABI
 cmake/package.cmake         release bundle
 cmake/plugins.conf.example  how ImageViewer's manifest refers to this plugin
 cmake/models.conf.example   the model manifest format
-doc/imageai-plan.md         P0/P1/P2 plan and the SDK contract rationale
+doc/imageai-plan.md         P0/P1/P2 plan, the SDK contract rationale and P0 status
 ```
 
 ## Build
@@ -48,8 +53,12 @@ doc/imageai-plan.md         P0/P1/P2 plan and the SDK contract rationale
 ```bash
 git submodule update --init --recursive
 
+# ONNX Runtime (git-ignored, ~110 MB package -> headers + one runtime library)
+pwsh tools/fetch_onnxruntime.ps1            # win-x64 cpu, 1.20.1
+pwsh tools/fetch_onnxruntime.ps1 -Platform linux-x64
+
 cmake -S . -B build-win-x64 -G "Visual Studio 17 2022" -A x64
-cmake --build build-win-x64 --config Release --target imageai_plugin imageai_core_test
+cmake --build build-win-x64 --config Release
 ctest --test-dir build-win-x64 -C Release --output-on-failure
 ```
 
@@ -57,9 +66,34 @@ Single-config generators (`Ninja`, `Unix Makefiles`) work the same way; set
 `CMAKE_BUILD_TYPE=Release` there. Separate build directories per
 generator/architecture, as in ImageViewer.
 
+Without `third_party/onnxruntime` the configure step prints a status line and
+builds the engine-less variant (still valid: it answers `NOT_AVAILABLE` and
+reports no backend). The runtime is copied next to the plugin and the test
+binaries after each build, because the sandbox starts in an arbitrary working
+directory and the loader only searches the module directory.
+
+`-DIMAGEAI_ORT_DIR=<path>` points at another distribution.
 `-DIMAGEAI_SDK_DIR=<path>` builds against a local SDK checkout instead of the
 submodule, which is how a contract change is validated before it is tagged.
 `-DIMAGEAI_BUILD_TESTS=OFF` skips the tests.
+
+### Tests
+
+`imageai_core_test` is the headless unit test. With an engine and a model it also
+runs one real inference (`TestOrtAcceptance`), and says so when it cannot:
+
+```bash
+python tools/make_test_model.py --out tests/models    # 2x nearest fixture, ~400 B
+ctest --test-dir build-win-x64 -C Release             # both tests
+```
+
+`imageai_smoke` is the end-to-end counterpart: it loads the built library through
+`ivPluginGetApiV1`, checks the ABI and the manifest, then compares a two-tile pass
+with a real halo against one untiled pass, byte for byte.
+
+```bash
+imageai_smoke build-win-x64/Release/imageai_plugin.dll --models tests/models
+```
 
 ## Contract in one screen
 
@@ -104,9 +138,10 @@ manifest simply records their license.
 ## Install into ImageViewer
 
 Merge the `[imageai]` section from `cmake/plugins.conf.example` into
-`<app>/plugins/plugins.conf`; the opcodes are numeric there because the client's
-op name table predates the AI family. ImageViewer's portable package carries no
-plugin, no license and no weights — this repository publishes all three.
+`<app>/plugins/plugins.conf`. The AI opcodes can be written by name
+(`op.ai_superres=30`) or numerically (`op.11=30`). ImageViewer's portable package
+carries no plugin, no license and no weights — this repository publishes all
+three.
 
 ## Package
 

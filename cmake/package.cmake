@@ -31,6 +31,21 @@ file(SHA256 "${PLUGIN_FILE}" _plugin_hash)
 get_filename_component(_plugin_name "${PLUGIN_FILE}" NAME)
 file(WRITE "${_stage}/SHA256SUMS.txt" "${_plugin_hash}  ${_plugin_name}\n")
 
+# The engine is a separate runtime library the plugin loads from its own
+# directory at run time. Without it the bundle installs fine and then answers
+# NOT_AVAILABLE for every call, so it ships in the same zip and is hashed with
+# the plugin.
+if(DEFINED RUNTIME_FILE AND RUNTIME_FILE)
+    if(NOT EXISTS "${RUNTIME_FILE}")
+        message(FATAL_ERROR "RUNTIME_FILE does not exist: '${RUNTIME_FILE}'")
+    endif()
+    file(COPY "${RUNTIME_FILE}" DESTINATION "${_stage}")
+    file(SHA256 "${RUNTIME_FILE}" _runtime_hash)
+    get_filename_component(_runtime_name "${RUNTIME_FILE}" NAME)
+    file(APPEND "${_stage}/SHA256SUMS.txt"
+        "${_runtime_hash}  ${_runtime_name}\n")
+endif()
+
 set(_archive "${OUTPUT_ROOT}/${PACKAGE_NAME}.zip")
 file(REMOVE "${_archive}")
 execute_process(

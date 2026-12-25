@@ -1,0 +1,468 @@
+// ONNX Runtime backend (CPU execution provider).
+//
+// The runtime is loaded dynamically instead of being linked: the plugin must
+// build and load on a machine that has no runtime at all (it then answers
+// IVP_STATUS_NOT_AVAILABLE), and the release bundle ships onnxruntime.dll next
+// to imageai_plugin.dll rather than inside it. ORT_API_MANUAL_INIT is what makes
+// that possible with the C++ wrapper: every Ort:: call goes through the function
+// table we hand it after LoadLibrary.
+//
+// One model path maps to one session, kept alive across tiles. A session holds
+// the loaded graph and its arenas, so rebuilding it per tile - which is what a
+// stateless tile handler would do - costs one to two orders of magnitude more
+// than the inference itself. The cache is small and LRU because a user may
+// switch models and each live session holds real memory.
+
+#include "ai_backend.h"
+
+#ifdef IMAGEAI_WITH_ORT
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "plugin_paths.h"
+
+#define ORT_API_MANUAL_INIT
+#include <onnxruntime_cxx_api.h>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <dlfcn.h>
+#endif
+
+namespace ImageAI {
+namespace {
+
+// Two live sessions is enough for the app's "compare two models" case and keeps
+// the cache from holding a whole model zoo resident.
+constexpr std::size_t kMaxSessions = 2;
+
+using OrtGetApiBaseFn = const OrtApiBase* (*)();
+
+// The runtime handle stays open for the lifetime of the process on purpose:
+// dlclose/LoadLibrary churn under a live Ort::Env is not worth the risk.
+void* g_runtimeHandle = nullptr;
+bool g_runtimeReady = false;
+std::string g_runtimeError;
+std::once_flag g_runtimeOnce;
+
+std::string JoinPath(const std::string& dir, const char* name)
+{
+    if (dir.empty())
+        return std::string(name);
+    std::string result = dir;
+    if (result.back() != '/' && result.back() != '\\')
+        result.push_back('/');
+    result += name;
+    return result;
+}
+
+std::string LibraryFileName()
+{
+#if defined(_WIN32)
+    return "onnxruntime.dll";
+#elif defined(__APPLE__)
+    return "libonnxruntime.dylib";
+#else
+    return "libonnxruntime.so";
+#endif
+}
+
+void* OpenLibrary(const std::string& path)
+{
+#if defined(_WIN32)
+    // UTF-8 -> UTF-16: the sandbox may live under a non-ASCII path.
+    if (path.empty())
+        return nullptr;
+    const int length = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (length <= 0)
+        return nullptr;
+    std::wstring wide(static_cast<std::size_t>(length), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wide.data(), length) <= 0)
+        return nullptr;
+    wide.resize(static_cast<std::size_t>(length) - 1);
+    return static_cast<void*>(LoadLibraryW(wide.c_str()));
+#else
+    return path.empty() ? nullptr : dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+void* ResolveSymbol(void* handle, const char* name)
+{
+#if defined(_WIN32)
+    return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(handle), name));
+#else
+    return dlsym(handle, name);
+#endif
+}
+
+// Search order: an explicit override, then the plugin's own directory (what the
+// release bundle ships), then the loader's default search path. The sandbox's
+// working directory is not part of it, which is why the explicit candidates come
+// first: relying on the OS search order would make behaviour depend on where the
+// user started ImageViewer.
+Ort::Env& RuntimeEnv()
+{
+    static Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "imageai");
+    return env;
+}
+
+bool EnsureRuntime(std::string& error)
+{
+    std::call_once(g_runtimeOnce, []()
+    {
+        std::vector<std::string> candidates;
+        if (const char* override = std::getenv("IMAGEAI_ORT_LIBRARY"))
+        {
+            if (override[0] != '\0')
+                candidates.push_back(override);
+        }
+        const std::string moduleDir = ModuleFileDirectory();
+        if (!moduleDir.empty())
+            candidates.push_back(JoinPath(moduleDir, LibraryFileName().c_str()));
+        candidates.push_back(LibraryFileName());
+
+        std::string reasons;
+        for (const std::string& candidate : candidates)
+        {
+            void* handle = OpenLibrary(candidate);
+            if (handle == nullptr)
+                continue;
+            OrtGetApiBaseFn getApiBase =
+                reinterpret_cast<OrtGetApiBaseFn>(ResolveSymbol(handle, "OrtGetApiBase"));
+            if (getApiBase == nullptr)
+            {
+                reasons += candidate + ": OrtGetApiBase is missing; ";
+                continue;
+            }
+            const OrtApiBase* base = getApiBase();
+            const OrtApi* api = base != nullptr ? base->GetApi(ORT_API_VERSION) : nullptr;
+            if (api == nullptr)
+            {
+                // A runtime older than these headers is a packaging mistake, not
+                // a runtime condition: name both sides so it can be fixed.
+                reasons += candidate + ": " +
+                    (base != nullptr ? base->GetVersionString() : "unknown version") +
+                    " does not provide API version " +
+                    std::to_string(ORT_API_VERSION) + "; ";
+                continue;
+            }
+            // No exception may escape here: call_once would cache the failure
+            // and report it forever, but the host deserves a reason string.
+            try
+            {
+                Ort::InitApi(api);
+                (void)RuntimeEnv();
+            }
+            catch (const std::exception& ex)
+            {
+                reasons += candidate + ": runtime initialisation failed (" + ex.what() + "); ";
+                continue;
+            }
+            g_runtimeHandle = handle;
+            g_runtimeReady = true;
+            return;
+        }
+
+        g_runtimeError = reasons.empty()
+            ? "no ONNX Runtime library was found (set IMAGEAI_ORT_LIBRARY)"
+            : "no usable ONNX Runtime: " + reasons;
+    });
+
+    if (!g_runtimeReady)
+    {
+        error = g_runtimeError;
+        return false;
+    }
+    return true;
+}
+
+struct SessionSlot
+{
+    std::string key;
+    std::unique_ptr<Ort::Session> session;
+    std::string inputName;
+    std::string outputName;
+};
+
+std::string BuildSessionKey(const TileRequest& request)
+{
+    // Backend and precision are part of the key: the same weights compiled with
+    // a different provider is a different graph, and reusing one for the other
+    // would silently run the wrong thing.
+    return request.weights + "|" + std::to_string(request.backend) + "|" +
+        std::to_string(request.precision);
+}
+
+// RGBA8 tile -> float NCHW RGB in [0,1]. Alpha is dropped here on purpose: the
+// upscale writes it back by nearest neighbour, because a model trained on RGB
+// would treat a premultiplied alpha channel as image content.
+void RgbaToTensor(const uint8_t* source, int width, int height, int stride,
+    float* destination)
+{
+    const std::size_t plane = static_cast<std::size_t>(width) * height;
+    for (int y = 0; y < height; ++y)
+    {
+        const uint8_t* row = source + static_cast<std::size_t>(y) * stride;
+        for (int x = 0; x < width; ++x)
+        {
+            const std::size_t index = static_cast<std::size_t>(y) * width + x;
+            const uint8_t* pixel = row + static_cast<std::size_t>(x) * 4;
+            destination[index] = static_cast<float>(pixel[0]) * (1.0f / 255.0f);
+            destination[plane + index] = static_cast<float>(pixel[1]) * (1.0f / 255.0f);
+            destination[plane * 2 + index] = static_cast<float>(pixel[2]) * (1.0f / 255.0f);
+        }
+    }
+}
+
+uint8_t ToByte(float value)
+{
+    const float clamped = std::clamp(value, 0.0f, 1.0f);
+    return static_cast<uint8_t>(clamped * 255.0f + 0.5f);
+}
+
+// Tensor channels -> RGBA8 output. Alpha comes from the input tile scaled with
+// nearest neighbour, so a super-resolved result keeps the source's transparency
+// even though the model never saw it.
+void TensorToRgba(const float* source, int channels, int width, int height,
+    const uint8_t* alphaSource, int alphaWidth, int alphaHeight, int alphaStride,
+    uint8_t* destination, int destinationStride)
+{
+    const std::size_t plane = static_cast<std::size_t>(width) * height;
+    for (int y = 0; y < height; ++y)
+    {
+        uint8_t* row = destination + static_cast<std::size_t>(y) * destinationStride;
+        const int alphaY = alphaHeight > 0
+            ? std::min(alphaHeight - 1, y * alphaHeight / height) : 0;
+        for (int x = 0; x < width; ++x)
+        {
+            const std::size_t index = static_cast<std::size_t>(y) * width + x;
+            uint8_t* pixel = row + static_cast<std::size_t>(x) * 4;
+            pixel[0] = ToByte(source[index]);
+            pixel[1] = ToByte(channels > 1 ? source[plane + index] : source[index]);
+            pixel[2] = ToByte(channels > 2 ? source[plane * 2 + index] : source[index]);
+            if (alphaSource != nullptr)
+            {
+                const int alphaX = alphaWidth > 0
+                    ? std::min(alphaWidth - 1, x * alphaWidth / width) : 0;
+                pixel[3] = alphaSource[static_cast<std::size_t>(alphaY) * alphaStride +
+                    static_cast<std::size_t>(alphaX) * 4 + 3];
+            }
+            else
+            {
+                pixel[3] = 255;
+            }
+        }
+    }
+}
+
+class OrtBackend : public AiBackend
+{
+public:
+    IvpStatus Run(const TileRequest& request, std::string& error) override;
+    void Reset() override;
+    uint32_t SupportedBackends() const override;
+
+private:
+    SessionSlot* Acquire(const TileRequest& request, std::string& error);
+    void Touch(std::size_t index);
+
+    std::mutex lock_;
+    std::list<SessionSlot> slots_;
+};
+
+uint32_t OrtBackend::SupportedBackends() const
+{
+    // One bit, and only when the runtime is actually loadable: reporting a
+    // backend that cannot open a library would make the model manifest advertise
+    // models that fail on first use.
+    std::string error;
+    if (!EnsureRuntime(error))
+        return 0;
+    return 1u << IVP_AI_BACKEND_CPU;
+}
+
+void OrtBackend::Reset()
+{
+    std::lock_guard<std::mutex> guard(lock_);
+    slots_.clear();
+}
+
+SessionSlot* OrtBackend::Acquire(const TileRequest& request, std::string& error)
+{
+    const std::string key = BuildSessionKey(request);
+    for (std::list<SessionSlot>::iterator it = slots_.begin(); it != slots_.end(); ++it)
+    {
+        if (it->key != key)
+            continue;
+        // Move to the front: the list is ordered by recency.
+        slots_.splice(slots_.begin(), slots_, it);
+        return &slots_.front();
+    }
+
+    SessionSlot slot;
+    slot.key = key;
+    try
+    {
+        Ort::SessionOptions options;
+        // Leave the intra-op thread count to the runtime: the sandbox holds one
+        // session and ORT's default already saturates the machine without
+        // fighting the host's own worker threads.
+        options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+
+#if defined(_WIN32)
+        // Session paths are wide on Windows; the manifest stores UTF-8.
+        const int length = MultiByteToWideChar(CP_UTF8, 0, request.weights.c_str(), -1,
+            nullptr, 0);
+        if (length <= 0)
+        {
+            error = "model path is not valid UTF-8";
+            return nullptr;
+        }
+        std::wstring wide(static_cast<std::size_t>(length), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, request.weights.c_str(), -1, wide.data(), length);
+        wide.resize(static_cast<std::size_t>(length) - 1);
+        slot.session = std::make_unique<Ort::Session>(RuntimeEnv(), wide.c_str(), options);
+#else
+        slot.session = std::make_unique<Ort::Session>(RuntimeEnv(), request.weights.c_str(),
+            options);
+#endif
+        Ort::AllocatorWithDefaultOptions allocator;
+        slot.inputName = slot.session->GetInputNameAllocated(0, allocator).get();
+        slot.outputName = slot.session->GetOutputNameAllocated(0, allocator).get();
+    }
+    catch (const Ort::Exception& ex)
+    {
+        error = std::string("failed to load model '") + request.modelId + "': " + ex.what();
+        return nullptr;
+    }
+
+    slots_.push_front(std::move(slot));
+    while (slots_.size() > kMaxSessions)
+        slots_.pop_back();
+    return &slots_.front();
+}
+
+IvpStatus OrtBackend::Run(const TileRequest& request, std::string& error)
+{
+    if (request.in == nullptr || request.out == nullptr ||
+        request.inWidth <= 0 || request.inHeight <= 0 ||
+        request.outWidth <= 0 || request.outHeight <= 0)
+    {
+        error = "AI tile has no pixels";
+        return IVP_STATUS_INVALID_ARGUMENT;
+    }
+    if (request.weights.empty())
+    {
+        error = "model has no weight file";
+        return IVP_STATUS_NOT_AVAILABLE;
+    }
+
+    if (!EnsureRuntime(error))
+        return IVP_STATUS_NOT_AVAILABLE;
+
+    // Only the CPU provider is compiled in. Saying so is better than silently
+    // running on the CPU after the user asked for the GPU, which would look like
+    // a quality or performance regression with no explanation.
+    if (request.backend != IVP_AI_BACKEND_AUTO && request.backend != IVP_AI_BACKEND_CPU)
+    {
+        error = "only the CPU inference backend is available in this build";
+        return IVP_STATUS_UNSUPPORTED;
+    }
+    if (request.precision == IVP_AI_PRECISION_FP16)
+    {
+        error = "fp16 inference is not available on the CPU backend";
+        return IVP_STATUS_UNSUPPORTED;
+    }
+
+    std::lock_guard<std::mutex> guard(lock_);
+    SessionSlot* slot = Acquire(request, error);
+    if (slot == nullptr)
+        return IVP_STATUS_NOT_AVAILABLE;
+
+    const std::size_t inputPixels =
+        static_cast<std::size_t>(request.inWidth) * static_cast<std::size_t>(request.inHeight);
+    std::vector<float> inputValues(inputPixels * 3);
+    RgbaToTensor(request.in, request.inWidth, request.inHeight, request.inStride,
+        inputValues.data());
+
+    const std::int64_t inputShape[4] = { 1, 3, request.inHeight, request.inWidth };
+    try
+    {
+        Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        Ort::Value input = Ort::Value::CreateTensor<float>(memory, inputValues.data(),
+            inputValues.size(), inputShape, 4);
+
+        const char* inputNames[1] = { slot->inputName.c_str() };
+        const char* outputNames[1] = { slot->outputName.c_str() };
+        std::vector<Ort::Value> outputs = slot->session->Run(Ort::RunOptions{ nullptr },
+            inputNames, &input, 1, outputNames, 1);
+        if (outputs.empty() || !outputs[0].IsTensor())
+        {
+            error = "model produced no tensor";
+            return IVP_STATUS_BACKEND_ERROR;
+        }
+
+        const auto info = outputs[0].GetTensorTypeAndShapeInfo();
+        const std::vector<std::int64_t> shape = info.GetShape();
+        const std::size_t elementCount = info.GetElementCount();
+        const std::int64_t channels64 = shape.size() == 4 ? shape[1] : 3;
+        const int channels = static_cast<int>(std::max<std::int64_t>(1, channels64));
+
+        // The model, not the caller, decides the output geometry. When it does
+        // not match the tile the host asked for, the honest answer is an error:
+        // cropping or stretching here would hide a scale mismatch between the
+        // manifest and the weights.
+        const std::size_t expected =
+            static_cast<std::size_t>(request.outWidth) * request.outHeight * 3;
+        if (elementCount < expected)
+        {
+            error = "model output is " +
+                std::to_string(shape.size() == 4 ? shape[3] : 0) + "x" +
+                std::to_string(shape.size() == 4 ? shape[2] : 0) + "x" +
+                std::to_string(channels) + ", expected " +
+                std::to_string(request.outWidth) + "x" +
+                std::to_string(request.outHeight) + "x3";
+            return IVP_STATUS_BACKEND_ERROR;
+        }
+
+        TensorToRgba(outputs[0].GetTensorData<float>(), channels, request.outWidth,
+            request.outHeight, request.in, request.inWidth, request.inHeight,
+            request.inStride, request.out, request.outStride);
+    }
+    catch (const Ort::Exception& ex)
+    {
+        error = std::string("inference failed: ") + ex.what();
+        // A failed run usually means the graph and the tile disagree; dropping
+        // the session makes the next call rebuild rather than repeat it.
+        slots_.clear();
+        return IVP_STATUS_BACKEND_ERROR;
+    }
+
+    return IVP_STATUS_OK;
+}
+
+} // namespace
+
+std::unique_ptr<AiBackend> CreateAiBackend()
+{
+    return std::make_unique<OrtBackend>();
+}
+
+} // namespace ImageAI
+
+#endif // IMAGEAI_WITH_ORT

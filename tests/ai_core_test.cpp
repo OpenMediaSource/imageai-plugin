@@ -6,18 +6,22 @@
 // drifts by the padding, a min/max that disagrees with the sample it came from)
 // are exactly the parts that must be checked without one.
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "ai_backend.h"
 #include "ai_ops.h"
 #include "imageplugin/ai.h"
 #include "imageplugin/perf.h"
 #include "model_registry.h"
 #include "perf_registry.h"
+#include "plugin_paths.h"
 
 namespace {
 
@@ -322,6 +326,167 @@ void TestPerfSnapshot()
     CHECK(header->record_count == 1);
 }
 
+// Real-engine acceptance test. Skipped (with a message, not a failure) when this
+// build has no engine or no model is installed, because weights are distributed
+// separately from the plugin -- `python tools/make_test_model.py` produces the
+// fixture the test looks for.
+//
+// It exists because the two failure modes that matter cannot be seen in the
+// padding math alone: a tensor layout mix-up (RGBA vs RGB, NCHW vs NHWC) and a
+// tiling seam. Both show up here as a wrong pixel.
+void TestOrtAcceptance()
+{
+#ifdef IMAGEAI_WITH_ORT
+    std::string error;
+    ImageAI::ModelRegistry registry;
+    const std::string dir = ImageAI::ModelsDirectory();
+    if (!registry.LoadFromDirectory(dir, error))
+    {
+        std::printf("skipping ORT acceptance: %s (%s)\n", error.c_str(), dir.c_str());
+        return;
+    }
+    const ImageAI::ModelSpec* model = registry.FindForOp(IVP_OP_AI_SUPERRES);
+    if (model == nullptr || !model->installed)
+    {
+        std::printf("skipping ORT acceptance: no superres model in %s\n", dir.c_str());
+        return;
+    }
+
+    std::unique_ptr<ImageAI::AiBackend> backend = ImageAI::CreateAiBackend();
+    const uint32_t backends = backend->SupportedBackends();
+    if ((backends & (1u << IVP_AI_BACKEND_CPU)) == 0)
+    {
+        std::printf("skipping ORT acceptance: cpu backend unavailable\n");
+        return;
+    }
+
+    IvpAiConfig config{};
+    config.struct_size = sizeof(IvpAiConfig);
+    config.enabled = 1;
+    config.backend = IVP_AI_BACKEND_CPU;
+    // -1: the caller supplies real halo pixels, so the plugin must not pad.
+    config.overlap = -1;
+    CHECK(ImageAI::ResolveOverlap(config, *model, 16, 16) == 0);
+
+    // 1. One 8x8 tile. A nearest model must reproduce every input pixel as a
+    // 2x2 block, which fails loudly if channels or strides are swapped.
+    const int srcW = 8;
+    const int srcH = 8;
+    const int scale = 2;
+    std::vector<uint8_t> source(static_cast<std::size_t>(srcW) * srcH * 4);
+    for (int y = 0; y < srcH; ++y)
+    {
+        for (int x = 0; x < srcW; ++x)
+        {
+            uint8_t* pixel = source.data() +
+                (static_cast<std::size_t>(y) * srcW + x) * 4;
+            pixel[0] = static_cast<uint8_t>(x * 16 + 1);
+            pixel[1] = static_cast<uint8_t>(y * 16 + 2);
+            pixel[2] = static_cast<uint8_t>((x + y) * 8 + 3);
+            pixel[3] = 255;
+        }
+    }
+    const int outW = srcW * scale;
+    const int outH = srcH * scale;
+    std::vector<uint8_t> tileOutput(static_cast<std::size_t>(outW) * outH * 4);
+    error.clear();
+    CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, config, *model, *backend,
+        source.data(), srcW, srcH, srcW * 4, tileOutput.data(), outW * 4,
+        error) == IVP_STATUS_OK);
+    if (!error.empty())
+        std::printf("ORT acceptance error: %s\n", error.c_str());
+
+    for (int y = 0; y < outH; ++y)
+    {
+        for (int x = 0; x < outW; ++x)
+        {
+            const uint8_t* expect = source.data() +
+                (static_cast<std::size_t>(y / scale) * srcW + (x / scale)) * 4;
+            const uint8_t* actual = tileOutput.data() +
+                (static_cast<std::size_t>(y) * outW + x) * 4;
+            CHECK(std::memcmp(expect, actual, 3) == 0);
+        }
+    }
+
+    // 2. Tiling seam check, using the contract the host follows: interior tiles
+    // of 8x8 with a 2px halo cut from real neighbours, overlap sent as -1, and
+    // only the interior copied back. The result must equal one untiled pass.
+    const int fullW = 24;
+    const int fullH = 18;
+    std::vector<uint8_t> full(static_cast<std::size_t>(fullW) * fullH * 4);
+    for (int y = 0; y < fullH; ++y)
+    {
+        for (int x = 0; x < fullW; ++x)
+        {
+            uint8_t* pixel = full.data() + (static_cast<std::size_t>(y) * fullW + x) * 4;
+            pixel[0] = static_cast<uint8_t>((x * 37) & 0xFF);
+            pixel[1] = static_cast<uint8_t>((y * 53) & 0xFF);
+            pixel[2] = static_cast<uint8_t>(((x ^ y) * 11) & 0xFF);
+            pixel[3] = 255;
+        }
+    }
+
+    std::vector<uint8_t> whole(static_cast<std::size_t>(fullW) * scale *
+        fullH * scale * 4);
+    error.clear();
+    CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, config, *model, *backend,
+        full.data(), fullW, fullH, fullW * 4, whole.data(), fullW * scale * 4,
+        error) == IVP_STATUS_OK);
+
+    std::vector<uint8_t> tiled(whole.size(), 0);
+    const int tile = 8;
+    const int halo = 2;
+    for (int ty = 0; ty < fullH; ty += tile)
+    {
+        for (int tx = 0; tx < fullW; tx += tile)
+        {
+            const int innerW = std::min(tile, fullW - tx);
+            const int innerH = std::min(tile, fullH - ty);
+            const int hx0 = std::max(0, tx - halo);
+            const int hy0 = std::max(0, ty - halo);
+            const int hx1 = std::min(fullW, tx + innerW + halo);
+            const int hy1 = std::min(fullH, ty + innerH + halo);
+            const int bufW = hx1 - hx0;
+            const int bufH = hy1 - hy0;
+
+            std::vector<uint8_t> tileIn(static_cast<std::size_t>(bufW) * bufH * 4);
+            for (int row = 0; row < bufH; ++row)
+            {
+                std::memcpy(tileIn.data() + static_cast<std::size_t>(row) * bufW * 4,
+                    full.data() + static_cast<std::size_t>(hy0 + row) * fullW * 4 +
+                        static_cast<std::size_t>(hx0) * 4,
+                    static_cast<std::size_t>(bufW) * 4);
+            }
+            const int bufOutW = bufW * scale;
+            std::vector<uint8_t> tileOut(
+                static_cast<std::size_t>(bufOutW) * bufH * scale * 4);
+            error.clear();
+            CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, config, *model, *backend,
+                tileIn.data(), bufW, bufH, bufW * 4, tileOut.data(),
+                bufOutW * 4, error) == IVP_STATUS_OK);
+
+            const int interiorX = (tx - hx0) * scale;
+            const int interiorY = (ty - hy0) * scale;
+            for (int row = 0; row < innerH * scale; ++row)
+            {
+                std::memcpy(
+                    tiled.data() +
+                        static_cast<std::size_t>(ty * scale + row) * fullW * scale * 4 +
+                        static_cast<std::size_t>(tx * scale) * 4,
+                    tileOut.data() +
+                        static_cast<std::size_t>(interiorY + row) * bufOutW * 4 +
+                        static_cast<std::size_t>(interiorX) * 4,
+                    static_cast<std::size_t>(innerW * scale) * 4);
+            }
+        }
+    }
+    CHECK(std::memcmp(whole.data(), tiled.data(), whole.size()) == 0);
+    std::printf("ORT acceptance: model %s ok\n", model->id.c_str());
+#else
+    std::printf("skipping ORT acceptance: built without an inference engine\n");
+#endif
+}
+
 } // namespace
 
 int main()
@@ -332,6 +497,7 @@ int main()
     TestConfigValidation();
     TestTilePaddingAndCrop();
     TestPerfSnapshot();
+    TestOrtAcceptance();
 
     if (g_failures != 0)
     {

@@ -11,6 +11,9 @@ dist/
 models/
 resource/outImage/
 
+# fetched third-party drops (tools/fetch_onnxruntime.ps1)
+third_party/onnxruntime/
+
 # editor / tooling
 .vs/
 .vscode/

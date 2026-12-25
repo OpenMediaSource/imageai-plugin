@@ -46,6 +46,11 @@ std::string ModuleDirectory()
 
 } // namespace
 
+std::string ModuleFileDirectory()
+{
+    return ModuleDirectory();
+}
+
 std::string ModelsDirectory()
 {
     if (const char* override = std::getenv("IMAGEAI_MODELS_DIR"))

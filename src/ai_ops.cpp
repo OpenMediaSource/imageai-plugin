@@ -87,8 +87,16 @@ int ResolveScale(uint32_t opcode, const IvpAiConfig& config, const ModelSpec& mo
 uint32_t ResolveOverlap(const IvpAiConfig& config, const ModelSpec& model,
     int width, int height)
 {
-    uint32_t overlap = config.overlap > 0 ? static_cast<uint32_t>(config.overlap)
-                                          : model.overlap;
+    // A negative overlap is the caller saying "the halo is already real pixels
+    // cut from the source image, do not pad again". Only 0 asks the plugin to
+    // fall back to the model's own preference.
+    uint32_t overlap = 0;
+    if (config.overlap < 0)
+        overlap = 0;
+    else if (config.overlap == 0)
+        overlap = model.overlap;
+    else
+        overlap = static_cast<uint32_t>(config.overlap);
     // A tile needs interior pixels to crop back to; anything else would make the
     // padded buffer grow without changing the result.
     const int limit = (std::min(width, height) - 1) / 2;
@@ -154,6 +162,7 @@ IvpStatus RunTile(uint32_t opcode, const IvpAiConfig& config, const ModelSpec& m
     request.backend = config.backend;
     request.precision = config.precision;
     request.modelId = model.id;
+    request.weights = model.weights;
 
     const IvpStatus status = backend.Run(request, error);
     if (status != IVP_STATUS_OK)

@@ -39,6 +39,22 @@ endif()
 add_subdirectory(${IMAGEAI_SDK_DIR} ${CMAKE_CURRENT_BINARY_DIR}/image-plugin-sdk
     EXCLUDE_FROM_ALL)
 
+# --- Inference engine (ONNX Runtime) ----------------------------------------
+# Optional on purpose: the registry, the tiling math and the wire protocol must
+# build and test on a machine that has no runtime, and every AI call then answers
+# IVP_STATUS_NOT_AVAILABLE instead of failing to link. Tools/fetch_onnxruntime.ps1
+# populates the default location. The runtime is never vendored in git.
+set(IMAGEAI_ORT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime"
+    CACHE PATH "ONNX Runtime distribution (headers + runtime library)")
+if(IMAGEAI_ORT_DIR AND EXISTS "${IMAGEAI_ORT_DIR}/include/onnxruntime_cxx_api.h")
+    set(IMAGEAI_WITH_ORT ON)
+else()
+    set(IMAGEAI_WITH_ORT OFF)
+    message(STATUS
+        "imageai: no ONNX Runtime at ${IMAGEAI_ORT_DIR}; building without an "
+        "inference engine (run tools/fetch_onnxruntime.ps1, then reconfigure)")
+endif()
+
 # --- Core (no OS plugin entry, unit-testable) --------------------------------
 # Kept separate from the shared library so the registry, the tiling math and the
 # perf snapshot can be tested headlessly, without a sandbox and without a GPU.
@@ -55,6 +71,15 @@ if(UNIX)
     target_link_libraries(imageai_core PUBLIC ${CMAKE_DL_LIBS})
 endif()
 
+if(IMAGEAI_WITH_ORT)
+    # Exactly one backend implementation is linked: backend_null.cpp compiles
+    # itself out when a real engine is present, so CreateAiBackend() has a single
+    # definition in every configuration.
+    target_sources(imageai_core PRIVATE src/backend_ort.cpp)
+    target_compile_definitions(imageai_core PUBLIC IMAGEAI_WITH_ORT=1)
+    target_include_directories(imageai_core PRIVATE "${IMAGEAI_ORT_DIR}/include")
+endif()
+
 # --- Out-of-process plugin shared library (ABI v1, SDK 1.5.0) ----------------
 add_library(imageai_plugin SHARED
     src/imageai_plugin_entry.cpp
@@ -65,6 +90,30 @@ target_compile_definitions(imageai_plugin PRIVATE
 target_link_libraries(imageai_plugin PRIVATE imageai_core)
 set_target_properties(imageai_plugin PROPERTIES OUTPUT_NAME "imageai_plugin")
 
+if(IMAGEAI_WITH_ORT)
+    # The sandbox starts in an arbitrary working directory, so the runtime has to
+    # sit beside the plugin for the loader's "own directory" candidate to hit.
+    if(WIN32)
+        set(IMAGEAI_ORT_RUNTIME "${IMAGEAI_ORT_DIR}/onnxruntime.dll")
+    elseif(APPLE)
+        set(IMAGEAI_ORT_RUNTIME "${IMAGEAI_ORT_DIR}/libonnxruntime.dylib")
+    else()
+        set(IMAGEAI_ORT_RUNTIME "${IMAGEAI_ORT_DIR}/libonnxruntime.so")
+    endif()
+    if(EXISTS "${IMAGEAI_ORT_RUNTIME}")
+        add_custom_command(TARGET imageai_plugin POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${IMAGEAI_ORT_RUNTIME}" "$<TARGET_FILE_DIR:imageai_plugin>"
+            COMMENT "Staging the ONNX Runtime next to imageai_plugin"
+            VERBATIM)
+        set(IMAGEAI_RUNTIME_FILE "${IMAGEAI_ORT_RUNTIME}")
+    else()
+        message(WARNING
+            "imageai: ${IMAGEAI_ORT_RUNTIME} is missing; the plugin will have no "
+            "runtime beside it at run time")
+    endif()
+endif()
+
 # --- Headless unit tests ----------------------------------------------------
 option(IMAGEAI_BUILD_TESTS "Build the headless unit tests" ON)
 if(IMAGEAI_BUILD_TESTS)
@@ -72,6 +121,31 @@ if(IMAGEAI_BUILD_TESTS)
     add_executable(imageai_core_test tests/ai_core_test.cpp)
     target_link_libraries(imageai_core_test PRIVATE imageai_core)
     add_test(NAME imageai_core_test COMMAND imageai_core_test)
+    if(IMAGEAI_WITH_ORT)
+        # Makes the in-process acceptance test actually run; without an engine it
+        # prints why it was skipped instead.
+        set_tests_properties(imageai_core_test PROPERTIES
+            ENVIRONMENT "IMAGEAI_MODELS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/models")
+    endif()
+
+    # End-to-end check of the built library through the plugin ABI, which is the
+    # only path the unit test cannot reach (struct sizes, roles, manifest flags).
+    # It needs a model to do anything: without one it reports a skipped check.
+    add_executable(imageai_smoke tools/ai_smoke.cpp)
+    target_link_libraries(imageai_smoke PRIVATE ImagePluginSdk)
+    add_dependencies(imageai_smoke imageai_plugin)
+    if(IMAGEAI_WITH_ORT)
+        # The plugin loads the runtime from its own directory; running the smoke
+        # test from the build tree must find the staged copy as well.
+        add_custom_command(TARGET imageai_smoke POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${IMAGEAI_ORT_RUNTIME}" "$<TARGET_FILE_DIR:imageai_smoke>"
+            COMMENT "Staging the ONNX Runtime next to imageai_smoke"
+            VERBATIM)
+    endif()
+    add_test(NAME imageai_smoke
+        COMMAND imageai_smoke "$<TARGET_FILE:imageai_plugin>"
+            --models "${CMAKE_CURRENT_SOURCE_DIR}/tests/models")
 endif()
 
 # --- Release bundle ---------------------------------------------------------
@@ -118,6 +192,7 @@ set(IMAGEAI_PACKAGE_NAME "imageai-plugin-${IMAGEAI_PACKAGE_ARCH}-${PROJECT_VERSI
 add_custom_target(package_imageai_plugin
     COMMAND ${CMAKE_COMMAND}
         "-DPLUGIN_FILE=$<TARGET_FILE:imageai_plugin>"
+        "-DRUNTIME_FILE=${IMAGEAI_RUNTIME_FILE}"
         "-DPLATFORM=${IMAGEAI_PACKAGE_PLATFORM}"
         "-DOUTPUT_ROOT=${CMAKE_BINARY_DIR}/dist"
         "-DPACKAGE_NAME=${IMAGEAI_PACKAGE_NAME}"

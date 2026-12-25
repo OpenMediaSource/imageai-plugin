@@ -8,6 +8,10 @@
 
 #include "ai_backend.h"
 
+// Compiles out when a real engine is linked, so CreateAiBackend() has exactly
+// one definition in every configuration.
+#ifndef IMAGEAI_WITH_ORT
+
 namespace ImageAI {
 namespace {
 
@@ -34,3 +38,5 @@ std::unique_ptr<AiBackend> CreateAiBackend()
 }
 
 } // namespace ImageAI
+
+#endif // IMAGEAI_WITH_ORT

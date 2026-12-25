@@ -13,6 +13,11 @@ namespace ImageAI {
 // default is what the release bundle ships.
 std::string ModelsDirectory();
 
+// Directory holding this shared library, empty when it cannot be resolved.
+// The inference runtime is looked up here first: the release bundle ships it
+// beside the plugin, and the sandbox starts in an arbitrary working directory.
+std::string ModuleFileDirectory();
+
 } // namespace ImageAI
 
 #endif // IMAGEAI_PLUGIN_PATHS_H

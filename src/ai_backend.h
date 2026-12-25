@@ -36,6 +36,9 @@ struct TileRequest
     int32_t backend = IVP_AI_BACKEND_AUTO;
     int32_t precision = IVP_AI_PRECISION_AUTO;
     std::string modelId;
+    // Absolute path of the weight file the backend must load. The backend keeps
+    // one session per path, so this - not the model id - is the cache key.
+    std::string weights;
 };
 
 class AiBackend

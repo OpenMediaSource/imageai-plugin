@@ -9,6 +9,8 @@ dist/
 
 # local test material
 models/
+# downloaded weights: repo-root model/, sibling of src/ (tools/fetch_models.ps1)
+/model/
 resource/outImage/
 
 # fetched third-party drops (tools/fetch_onnxruntime.ps1, one tree per provider)

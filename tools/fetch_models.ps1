@@ -6,7 +6,7 @@
 # anything whose sha256 does not match, so a weight file is verified once here
 # instead of on every load.
 #
-#   pwsh tools/fetch_models.ps1                       # <repo>/tests/models
+#   pwsh tools/fetch_models.ps1                       # <repo>/model
 #   pwsh tools/fetch_models.ps1 -ModelsDir D:\plugins\imageai\models
 #   pwsh tools/fetch_models.ps1 -Only real-esrgan-x4plus -Force
 #
@@ -14,6 +14,11 @@
 #
 #   url     = https://... (or a local path, which makes offline fixtures easy)
 #   sha256  = lowercase hex of the file
+#
+# Where a manifest's `url` points is a search order, not a preference: ModelScope
+# first (reachable, both files and license visible), then HuggingFace, then GitHub
+# release assets. Whichever it is, the hash below is what decides whether the file
+# is accepted.
 #
 # `url` is ignored by the plugin itself (unknown keys are), so one manifest still
 # serves both sides.
@@ -29,7 +34,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($ModelsDir))
 {
-    $ModelsDir = Join-Path $root "tests\models"
+    $ModelsDir = Join-Path $root "model"
 }
 $confPath = Join-Path $ModelsDir "models.conf"
 if (-not (Test-Path -LiteralPath $confPath))

@@ -16,7 +16,11 @@
 ;   overlap    recommended padding per side; must cover the model's receptive field
 ;   vram_mb    the plugin's own estimate at the default tile size
 ;   weights    path relative to this file
-;   sha256     lowercase hex of the weight file (informational in P0)
+;   sha256     lowercase hex of the weight file; verified when the manifest loads,
+;              and a mismatch marks the model uninstalled with a reason
+;   url        optional http(s) or local path, read only by tools/fetch_models.ps1;
+;              the plugin never goes online. Look for a weight in this order:
+;              ModelScope, then HuggingFace, then GitHub release assets.
 
 ; --- example: 4x super-resolution ---
 ;[real-esrgan-x4plus]

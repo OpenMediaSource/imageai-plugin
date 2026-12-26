@@ -6,6 +6,7 @@
 #include <fstream>
 
 #include "imageplugin/ai.h"
+#include "sha256.h"
 
 namespace ImageAI {
 namespace {
@@ -266,6 +267,27 @@ bool ModelRegistry::LoadFromDirectory(const std::string& dir, std::string& error
             model.weightBytes = static_cast<uint64_t>(size);
         else
             model.reason = "weights not found: " + model.weights;
+
+        // The manifest may pin the weight file by hash. A mismatch is treated as
+        // "not installed" rather than a warning: a truncated download or a
+        // substituted file produces plausible-looking pixels, and the hash is the
+        // only thing that distinguishes it from the real weights.
+        if (model.installed && !model.sha256.empty())
+        {
+            std::string actual;
+            std::string hashError;
+            if (!Sha256File(model.weights, actual, hashError))
+            {
+                model.installed = false;
+                model.reason = "weights cannot be hashed: " + hashError;
+            }
+            else if (actual != Lower(model.sha256))
+            {
+                model.installed = false;
+                model.reason = "weights sha256 mismatch, expected " +
+                    Lower(model.sha256).substr(0, 16) + "...";
+            }
+        }
     }
 
     return true;

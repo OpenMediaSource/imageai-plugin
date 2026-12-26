@@ -24,7 +24,7 @@ struct ModelSpec
     std::string version;
     std::string license;
     std::string weights;        // absolute path to the weight file
-    std::string sha256;         // lowercase hex, informational for now
+    std::string sha256;         // lowercase hex; verified at load when non-empty
     uint32_t opMask = 0;        // IVP_CAP_BIT(IVP_OP_AI_*)
     uint32_t backendMask = 0;   // 1 << IVP_AI_BACKEND_*
     int32_t scale = 0;          // 0 = not an upscaler

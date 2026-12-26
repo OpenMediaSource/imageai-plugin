@@ -193,8 +193,117 @@ bool EnsureRuntime(std::string& error)
     return true;
 }
 
-// How many sessions the reported VRAM budget allows.
+// Which execution providers the loaded runtime actually carries.
 //
+// Asked once and cached: the answer cannot change while the process lives, and a
+// provider that is not in this list cannot be appended at all. DML support is
+// therefore a property of the runtime file, not of this build - the same
+// imageai_plugin.dll loads against a CPU-only runtime and against the DirectML
+// one.
+const std::vector<std::string>& AvailableProviders()
+{
+    static const std::vector<std::string> providers = []()
+    {
+        std::string error;
+        if (!EnsureRuntime(error))
+            return std::vector<std::string>();
+        try
+        {
+            return Ort::GetAvailableProviders();
+        }
+        catch (const Ort::Exception&)
+        {
+            return std::vector<std::string>();
+        }
+    }();
+    return providers;
+}
+
+bool HasProvider(const char* name)
+{
+    for (const std::string& provider : AvailableProviders())
+    {
+        if (provider == name)
+            return true;
+    }
+    return false;
+}
+
+// DirectML is appended through the provider's own C entry point instead of a
+// compile-time header: that symbol exists only in the DirectML build of the
+// runtime, so looking it up is both the capability check and the call.
+using AppendDmlFn = OrtStatus*(ORT_API_CALL*)(OrtSessionOptions*, int);
+
+AppendDmlFn DmlEntryPoint()
+{
+    static const AppendDmlFn entry = []() -> AppendDmlFn
+    {
+        std::string error;
+        if (!EnsureRuntime(error) || g_runtimeHandle == nullptr)
+            return nullptr;
+        if (!HasProvider("DmlExecutionProvider"))
+            return nullptr;
+        return reinterpret_cast<AppendDmlFn>(
+            ResolveSymbol(g_runtimeHandle, "OrtSessionOptionsAppendExecutionProvider_DML"));
+    }();
+    return entry;
+}
+
+bool AppendDmlProvider(Ort::SessionOptions& options, std::string& error)
+{
+    const AppendDmlFn entry = DmlEntryPoint();
+    if (entry == nullptr)
+    {
+        error = "this ONNX Runtime build carries no DirectML provider";
+        return false;
+    }
+    // SessionOptions is a thin wrapper over OrtSessionOptions*, so the provider's
+    // C entry point takes it directly. Device 0 is the only adapter the contract
+    // has an index for; a multi-GPU host picks one by starting the sandbox on it.
+    OrtStatus* const status = entry(static_cast<OrtSessionOptions*>(options), 0);
+    if (status == nullptr)
+        return true;
+    const char* const text = Ort::GetApi().GetErrorMessage(status);
+    error = text != nullptr ? std::string(text) : std::string("DirectML provider was refused");
+    Ort::GetApi().ReleaseStatus(status);
+    return false;
+}
+
+// Which provider will actually run, or why the request cannot be honoured.
+// AUTO means "the fastest provider this build has" (the SDK's wording), so it
+// becomes DML when the runtime carries it and CPU otherwise. Naming a provider
+// the build lacks is an error, never a silent downgrade: a user who asked for
+// the GPU must not get a CPU result without being told.
+bool ResolveBackend(int32_t requested, int32_t& effective, std::string& error)
+{
+    if (requested == IVP_AI_BACKEND_CPU)
+    {
+        effective = IVP_AI_BACKEND_CPU;
+        return true;
+    }
+    if (requested == IVP_AI_BACKEND_DML)
+    {
+        if (DmlEntryPoint() == nullptr)
+        {
+            error = HasProvider("DmlExecutionProvider")
+                ? "the DirectML provider is present but exposes no entry point"
+                : "DirectML is not available in this ONNX Runtime build";
+            return false;
+        }
+        effective = IVP_AI_BACKEND_DML;
+        return true;
+    }
+    if (requested == IVP_AI_BACKEND_AUTO)
+    {
+        effective = DmlEntryPoint() != nullptr ? IVP_AI_BACKEND_DML : IVP_AI_BACKEND_CPU;
+        return true;
+    }
+    error = "AI backend " + std::to_string(requested) +
+        " is not implemented in this build";
+    return false;
+}
+
+// How many sessions the reported VRAM budget allows.//
 // Sessions are what this backend keeps resident: one per weight file, holding
 // the model bytes plus the activations of a tile-sized graph. A host that sets
 // max_vram_mb is saying how many may stay alive, so the number shapes the cache
@@ -225,12 +334,13 @@ struct SessionSlot
     std::string outputName;
 };
 
-std::string BuildSessionKey(const TileRequest& request)
+std::string BuildSessionKey(const TileRequest& request, int32_t effectiveBackend)
 {
     // Backend and precision are part of the key: the same weights compiled with
     // a different provider is a different graph, and reusing one for the other
-    // would silently run the wrong thing.
-    return request.weights + "|" + std::to_string(request.backend) + "|" +
+    // would silently run the wrong thing. The key uses the provider that will
+    // actually run, so AUTO and an explicit CPU request share one session.
+    return request.weights + "|" + std::to_string(effectiveBackend) + "|" +
         std::to_string(request.precision);
 }
 
@@ -304,8 +414,8 @@ public:
     uint32_t SupportedBackends() const override;
 
 private:
-    SessionSlot* Acquire(const TileRequest& request, std::string& error,
-        IvpStatus& status);
+    SessionSlot* Acquire(const TileRequest& request, int32_t effectiveBackend,
+        std::string& error, IvpStatus& status, bool& created);
     void Touch(std::size_t index);
 
     std::mutex lock_;
@@ -314,13 +424,16 @@ private:
 
 uint32_t OrtBackend::SupportedBackends() const
 {
-    // One bit, and only when the runtime is actually loadable: reporting a
-    // backend that cannot open a library would make the model manifest advertise
+    // Only what the runtime can actually open: reporting a backend that has no
+    // library or no provider behind it would make the model manifest advertise
     // models that fail on first use.
     std::string error;
     if (!EnsureRuntime(error))
         return 0;
-    return 1u << IVP_AI_BACKEND_CPU;
+    uint32_t mask = 1u << IVP_AI_BACKEND_CPU;
+    if (DmlEntryPoint() != nullptr)
+        mask |= 1u << IVP_AI_BACKEND_DML;
+    return mask;
 }
 
 void OrtBackend::Reset()
@@ -329,10 +442,11 @@ void OrtBackend::Reset()
     slots_.clear();
 }
 
-SessionSlot* OrtBackend::Acquire(const TileRequest& request, std::string& error,
-    IvpStatus& status)
+SessionSlot* OrtBackend::Acquire(const TileRequest& request, int32_t effectiveBackend,
+    std::string& error, IvpStatus& status, bool& created)
 {
     status = IVP_STATUS_NOT_AVAILABLE;
+    created = false;
     const std::size_t sessionLimit = BudgetedSessions(request);
     if (sessionLimit == 0)
     {
@@ -342,7 +456,7 @@ SessionSlot* OrtBackend::Acquire(const TileRequest& request, std::string& error,
         return nullptr;
     }
 
-    const std::string key = BuildSessionKey(request);
+    const std::string key = BuildSessionKey(request, effectiveBackend);
     for (std::list<SessionSlot>::iterator it = slots_.begin(); it != slots_.end(); ++it)
     {
         if (it->key != key)
@@ -361,6 +475,16 @@ SessionSlot* OrtBackend::Acquire(const TileRequest& request, std::string& error,
         // session and ORT's default already saturates the machine without
         // fighting the host's own worker threads.
         options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        if (effectiveBackend == IVP_AI_BACKEND_DML)
+        {
+            // Refused here rather than inside Ort::Session so the reason names the
+            // provider instead of surfacing as a generic graph-load failure.
+            if (!AppendDmlProvider(options, error))
+            {
+                status = IVP_STATUS_UNSUPPORTED;
+                return nullptr;
+            }
+        }
 
 #if defined(_WIN32)
         // Session paths are wide on Windows; the manifest stores UTF-8.
@@ -390,6 +514,7 @@ SessionSlot* OrtBackend::Acquire(const TileRequest& request, std::string& error,
     }
 
     slots_.push_front(std::move(slot));
+    created = true;
     while (slots_.size() > sessionLimit)
         slots_.pop_back();
     return &slots_.front();
@@ -413,23 +538,30 @@ IvpStatus OrtBackend::Run(const TileRequest& request, std::string& error)
     if (!EnsureRuntime(error))
         return IVP_STATUS_NOT_AVAILABLE;
 
-    // Only the CPU provider is compiled in. Saying so is better than silently
-    // running on the CPU after the user asked for the GPU, which would look like
-    // a quality or performance regression with no explanation.
-    if (request.backend != IVP_AI_BACKEND_AUTO && request.backend != IVP_AI_BACKEND_CPU)
+    // Only what the runtime carries is honoured. Saying so is better than
+    // silently running on the CPU after the user asked for the GPU, which would
+    // look like a quality or performance regression with no explanation.
+    int32_t effectiveBackend = IVP_AI_BACKEND_CPU;
+    if (!ResolveBackend(request.backend, effectiveBackend, error))
+        return IVP_STATUS_UNSUPPORTED;
+    if (request.precision == IVP_AI_PRECISION_FP16 &&
+        effectiveBackend != IVP_AI_BACKEND_DML)
     {
-        error = "only the CPU inference backend is available in this build";
+        error = "fp16 inference needs the DirectML provider; the CPU provider runs fp32";
         return IVP_STATUS_UNSUPPORTED;
     }
-    if (request.precision == IVP_AI_PRECISION_FP16)
+    if (request.precision != IVP_AI_PRECISION_AUTO &&
+        request.precision != IVP_AI_PRECISION_FP32 &&
+        request.precision != IVP_AI_PRECISION_FP16)
     {
-        error = "fp16 inference is not available on the CPU backend";
-        return IVP_STATUS_UNSUPPORTED;
+        error = "unknown AI precision " + std::to_string(request.precision);
+        return IVP_STATUS_INVALID_ARGUMENT;
     }
 
     std::lock_guard<std::mutex> guard(lock_);
     IvpStatus acquireStatus = IVP_STATUS_NOT_AVAILABLE;
-    SessionSlot* slot = Acquire(request, error, acquireStatus);
+    bool created = false;
+    SessionSlot* slot = Acquire(request, effectiveBackend, error, acquireStatus, created);
     if (slot == nullptr)
         return acquireStatus;
 
@@ -440,56 +572,78 @@ IvpStatus OrtBackend::Run(const TileRequest& request, std::string& error)
         inputValues.data());
 
     const std::int64_t inputShape[4] = { 1, 3, request.inHeight, request.inWidth };
-    try
-    {
-        Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        Ort::Value input = Ort::Value::CreateTensor<float>(memory, inputValues.data(),
-            inputValues.size(), inputShape, 4);
 
-        const char* inputNames[1] = { slot->inputName.c_str() };
-        const char* outputNames[1] = { slot->outputName.c_str() };
-        std::vector<Ort::Value> outputs = slot->session->Run(Ort::RunOptions{ nullptr },
-            inputNames, &input, 1, outputNames, 1);
-        if (outputs.empty() || !outputs[0].IsTensor())
+    // One full pass: build the input value, run, validate the output geometry and
+    // write the pixels. Kept as a lambda because a warmup call runs the very same
+    // pass an extra time - warming up with a different geometry would compile a
+    // different kernel set and buy nothing.
+    const auto runOnce = [&]() -> IvpStatus
+    {
+        try
         {
-            error = "model produced no tensor";
+            Ort::MemoryInfo memory =
+                Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+            Ort::Value input = Ort::Value::CreateTensor<float>(memory, inputValues.data(),
+                inputValues.size(), inputShape, 4);
+
+            const char* inputNames[1] = { slot->inputName.c_str() };
+            const char* outputNames[1] = { slot->outputName.c_str() };
+            std::vector<Ort::Value> outputs = slot->session->Run(Ort::RunOptions{ nullptr },
+                inputNames, &input, 1, outputNames, 1);
+            if (outputs.empty() || !outputs[0].IsTensor())
+            {
+                error = "model produced no tensor";
+                return IVP_STATUS_BACKEND_ERROR;
+            }
+
+            const auto info = outputs[0].GetTensorTypeAndShapeInfo();
+            const std::vector<std::int64_t> shape = info.GetShape();
+            const std::size_t elementCount = info.GetElementCount();
+            const std::int64_t channels64 = shape.size() == 4 ? shape[1] : 3;
+            const int channels = static_cast<int>(std::max<std::int64_t>(1, channels64));
+
+            // The model, not the caller, decides the output geometry. When it does
+            // not match the tile the host asked for, the honest answer is an error:
+            // cropping or stretching here would hide a scale mismatch between the
+            // manifest and the weights.
+            const std::size_t expected =
+                static_cast<std::size_t>(request.outWidth) * request.outHeight * 3;
+            if (elementCount < expected)
+            {
+                error = "model output is " +
+                    std::to_string(shape.size() == 4 ? shape[3] : 0) + "x" +
+                    std::to_string(shape.size() == 4 ? shape[2] : 0) + "x" +
+                    std::to_string(channels) + ", expected " +
+                    std::to_string(request.outWidth) + "x" +
+                    std::to_string(request.outHeight) + "x3";
+                return IVP_STATUS_BACKEND_ERROR;
+            }
+
+            TensorToRgba(outputs[0].GetTensorData<float>(), channels, request.outWidth,
+                request.outHeight, request.in, request.inWidth, request.inHeight,
+                request.inStride, request.out, request.outStride);
+        }
+        catch (const Ort::Exception& ex)
+        {
+            error = std::string("inference failed: ") + ex.what();
+            // A failed run usually means the graph and the tile disagree; dropping
+            // the session makes the next call rebuild rather than repeat it.
+            slots_.clear();
             return IVP_STATUS_BACKEND_ERROR;
         }
+        return IVP_STATUS_OK;
+    };
 
-        const auto info = outputs[0].GetTensorTypeAndShapeInfo();
-        const std::vector<std::int64_t> shape = info.GetShape();
-        const std::size_t elementCount = info.GetElementCount();
-        const std::int64_t channels64 = shape.size() == 4 ? shape[1] : 3;
-        const int channels = static_cast<int>(std::max<std::int64_t>(1, channels64));
-
-        // The model, not the caller, decides the output geometry. When it does
-        // not match the tile the host asked for, the honest answer is an error:
-        // cropping or stretching here would hide a scale mismatch between the
-        // manifest and the weights.
-        const std::size_t expected =
-            static_cast<std::size_t>(request.outWidth) * request.outHeight * 3;
-        if (elementCount < expected)
-        {
-            error = "model output is " +
-                std::to_string(shape.size() == 4 ? shape[3] : 0) + "x" +
-                std::to_string(shape.size() == 4 ? shape[2] : 0) + "x" +
-                std::to_string(channels) + ", expected " +
-                std::to_string(request.outWidth) + "x" +
-                std::to_string(request.outHeight) + "x3";
-            return IVP_STATUS_BACKEND_ERROR;
-        }
-
-        TensorToRgba(outputs[0].GetTensorData<float>(), channels, request.outWidth,
-            request.outHeight, request.in, request.inWidth, request.inHeight,
-            request.inStride, request.out, request.outStride);
-    }
-    catch (const Ort::Exception& ex)
+    // The first pass after a session is built pays for graph compilation, and it
+    // is the caller's tile when nobody warmed the session up. `warmup` says "pay
+    // it here, on a pass whose result is thrown away": the pixels are written
+    // twice and stay identical, only the timing moves.
+    const int passes = (created && request.warmup != 0) ? 2 : 1;
+    for (int pass = 0; pass < passes; ++pass)
     {
-        error = std::string("inference failed: ") + ex.what();
-        // A failed run usually means the graph and the tile disagree; dropping
-        // the session makes the next call rebuild rather than repeat it.
-        slots_.clear();
-        return IVP_STATUS_BACKEND_ERROR;
+        const IvpStatus status = runOnce();
+        if (status != IVP_STATUS_OK)
+            return status;
     }
 
     return IVP_STATUS_OK;

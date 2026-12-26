@@ -138,6 +138,12 @@ IvpStatus RunTile(uint32_t opcode, const IvpAiConfig& config, const ModelSpec& m
     const int paddedWidth = width + padding * 2;
     const int paddedHeight = height + padding * 2;
 
+    // Before allocating anything: the padded tile is what the engine will see,
+    // so the manifest window is checked against that, not against the caller's
+    // interior size.
+    if (!CheckModelGeometry(model, paddedWidth, paddedHeight, error))
+        return IVP_STATUS_INVALID_ARGUMENT;
+
     std::vector<uint8_t> paddedInput(
         static_cast<std::size_t>(paddedWidth) * paddedHeight * 4);
     PadRgba(input, width, height, inputStride, paddedInput.data(),
@@ -161,6 +167,7 @@ IvpStatus RunTile(uint32_t opcode, const IvpAiConfig& config, const ModelSpec& m
     request.scale = scale;
     request.backend = config.backend;
     request.precision = config.precision;
+    request.warmup = config.warmup;
     request.maxVramMb = config.max_vram_mb;
     request.modelId = model.id;
     request.weights = model.weights;
@@ -173,6 +180,30 @@ IvpStatus RunTile(uint32_t opcode, const IvpAiConfig& config, const ModelSpec& m
         padding * scale, padding * scale, targetWidth, targetHeight,
         output, outputStride);
     return IVP_STATUS_OK;
+}
+
+bool CheckModelGeometry(const ModelSpec& model, int width, int height,
+    std::string& error)
+{
+    const bool tooSmall = (model.minWidth > 0 && width < model.minWidth) ||
+        (model.minHeight > 0 && height < model.minHeight);
+    if (tooSmall)
+    {
+        error = "tile " + std::to_string(width) + "x" + std::to_string(height) +
+            " is below the model's minimum " + std::to_string(model.minWidth) + "x" +
+            std::to_string(model.minHeight) + "; increase the tile size";
+        return false;
+    }
+    const bool tooLarge = (model.maxWidth > 0 && width > model.maxWidth) ||
+        (model.maxHeight > 0 && height > model.maxHeight);
+    if (tooLarge)
+    {
+        error = "tile " + std::to_string(width) + "x" + std::to_string(height) +
+            " exceeds the model's maximum " + std::to_string(model.maxWidth) + "x" +
+            std::to_string(model.maxHeight) + "; reduce the tile size";
+        return false;
+    }
+    return true;
 }
 
 } // namespace ImageAI

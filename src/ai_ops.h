@@ -32,6 +32,13 @@ int ResolveScale(uint32_t opcode, const IvpAiConfig& config, const ModelSpec& mo
 uint32_t ResolveOverlap(const IvpAiConfig& config, const ModelSpec& model,
     int width, int height);
 
+// The manifest's size window, applied to the padded footprint the engine sees.
+// A weight file exported for 64 px patches misbehaves on an 8 px one, and a
+// silent 3000 px activation is a memory blow-up, so both ends are refused with a
+// reason instead of being discovered inside the runtime.
+bool CheckModelGeometry(const ModelSpec& model, int width, int height,
+    std::string& error);
+
 // Pads `input` (RGBA8, `width` x `height`) by the resolved overlap with edge
 // replication, runs one tile on `backend`, crops the padded result and writes
 // `width * scale` x `height * scale` pixels to `output`.

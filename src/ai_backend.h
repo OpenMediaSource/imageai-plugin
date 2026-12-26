@@ -35,6 +35,10 @@ struct TileRequest
     int scale = 1;            // 1 for restore/denoise, 2/4 for super-resolution
     int32_t backend = IVP_AI_BACKEND_AUTO;
     int32_t precision = IVP_AI_PRECISION_AUTO;
+    // Nonzero: a freshly created session gets one throwaway inference before the
+    // call it was created for, so the caller's first tile is not the one paying
+    // for graph compilation. It changes timing only, never pixels.
+    int32_t warmup = 0;
     // 0 = no budget. A backend that caches sessions must respect it rather than
     // report it back: the host sets it exactly when it cannot afford a second
     // model resident next to the running one.

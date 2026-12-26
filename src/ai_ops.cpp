@@ -161,6 +161,7 @@ IvpStatus RunTile(uint32_t opcode, const IvpAiConfig& config, const ModelSpec& m
     request.scale = scale;
     request.backend = config.backend;
     request.precision = config.precision;
+    request.maxVramMb = config.max_vram_mb;
     request.modelId = model.id;
     request.weights = model.weights;
 

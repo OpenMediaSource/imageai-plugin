@@ -481,6 +481,17 @@ void TestOrtAcceptance()
         }
     }
     CHECK(std::memcmp(whole.data(), tiled.data(), whole.size()) == 0);
+
+    // 3. A host that reports a VRAM budget must not change the pixels, only the
+    // number of sessions the backend keeps alive.
+    IvpAiConfig budgeted = config;
+    budgeted.max_vram_mb = 1;
+    std::vector<uint8_t> budgetedOutput(whole.size(), 0);
+    error.clear();
+    CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, budgeted, *model, *backend,
+        full.data(), fullW, fullH, fullW * 4, budgetedOutput.data(),
+        fullW * scale * 4, error) == IVP_STATUS_OK);
+    CHECK(std::memcmp(whole.data(), budgetedOutput.data(), whole.size()) == 0);
     std::printf("ORT acceptance: model %s ok\n", model->id.c_str());
 #else
     std::printf("skipping ORT acceptance: built without an inference engine\n");

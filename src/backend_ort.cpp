@@ -24,7 +24,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <list>
+#include <system_error>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -191,6 +193,30 @@ bool EnsureRuntime(std::string& error)
     return true;
 }
 
+// How many sessions the reported VRAM budget allows.
+//
+// Sessions are what this backend keeps resident: one per weight file, holding
+// the model bytes plus the activations of a tile-sized graph. A host that sets
+// max_vram_mb is saying how many may stay alive, so the number shapes the cache
+// instead of being reported back as a hint. Unknown weight size means "do not
+// guess": the default cap applies rather than a made-up budget.
+std::size_t BudgetedSessions(const TileRequest& request)
+{
+    if (request.maxVramMb <= 0 || request.weights.empty())
+        return kMaxSessions;
+    std::error_code failed;
+    const uint64_t weightsBytes = std::filesystem::file_size(request.weights, failed);
+    if (failed || weightsBytes == 0)
+        return kMaxSessions;
+    const uint64_t budget = static_cast<uint64_t>(request.maxVramMb) * 1024ull * 1024ull;
+    if (weightsBytes > budget)
+        return 0;
+    // Twice the file size: weights plus roughly one tile of activations. It is an
+    // estimate, but an optimistic cache is what this budget exists to prevent.
+    const std::size_t fits = static_cast<std::size_t>(budget / (weightsBytes * 2));
+    return std::clamp<std::size_t>(fits, 1, kMaxSessions);
+}
+
 struct SessionSlot
 {
     std::string key;
@@ -278,7 +304,8 @@ public:
     uint32_t SupportedBackends() const override;
 
 private:
-    SessionSlot* Acquire(const TileRequest& request, std::string& error);
+    SessionSlot* Acquire(const TileRequest& request, std::string& error,
+        IvpStatus& status);
     void Touch(std::size_t index);
 
     std::mutex lock_;
@@ -302,8 +329,19 @@ void OrtBackend::Reset()
     slots_.clear();
 }
 
-SessionSlot* OrtBackend::Acquire(const TileRequest& request, std::string& error)
+SessionSlot* OrtBackend::Acquire(const TileRequest& request, std::string& error,
+    IvpStatus& status)
 {
+    status = IVP_STATUS_NOT_AVAILABLE;
+    const std::size_t sessionLimit = BudgetedSessions(request);
+    if (sessionLimit == 0)
+    {
+        error = "model needs more than the " + std::to_string(request.maxVramMb) +
+            " MB budget this request allows";
+        status = IVP_STATUS_OUT_OF_MEMORY;
+        return nullptr;
+    }
+
     const std::string key = BuildSessionKey(request);
     for (std::list<SessionSlot>::iterator it = slots_.begin(); it != slots_.end(); ++it)
     {
@@ -352,7 +390,7 @@ SessionSlot* OrtBackend::Acquire(const TileRequest& request, std::string& error)
     }
 
     slots_.push_front(std::move(slot));
-    while (slots_.size() > kMaxSessions)
+    while (slots_.size() > sessionLimit)
         slots_.pop_back();
     return &slots_.front();
 }
@@ -390,9 +428,10 @@ IvpStatus OrtBackend::Run(const TileRequest& request, std::string& error)
     }
 
     std::lock_guard<std::mutex> guard(lock_);
-    SessionSlot* slot = Acquire(request, error);
+    IvpStatus acquireStatus = IVP_STATUS_NOT_AVAILABLE;
+    SessionSlot* slot = Acquire(request, error, acquireStatus);
     if (slot == nullptr)
-        return IVP_STATUS_NOT_AVAILABLE;
+        return acquireStatus;
 
     const std::size_t inputPixels =
         static_cast<std::size_t>(request.inWidth) * static_cast<std::size_t>(request.inHeight);

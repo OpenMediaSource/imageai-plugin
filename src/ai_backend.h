@@ -35,6 +35,10 @@ struct TileRequest
     int scale = 1;            // 1 for restore/denoise, 2/4 for super-resolution
     int32_t backend = IVP_AI_BACKEND_AUTO;
     int32_t precision = IVP_AI_PRECISION_AUTO;
+    // 0 = no budget. A backend that caches sessions must respect it rather than
+    // report it back: the host sets it exactly when it cannot afford a second
+    // model resident next to the running one.
+    int32_t maxVramMb = 0;
     std::string modelId;
     // Absolute path of the weight file the backend must load. The backend keeps
     // one session per path, so this - not the model id - is the cache key.

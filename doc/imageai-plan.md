@@ -245,5 +245,22 @@ P0 剩余（契约与骨架之后的部分）已在同一轮里补齐，明细�
 
 1. `IVP_OP_AI_DENOISE` 只有接口与后端路径，尚无随仓库发布的去噪权重；真实去噪质量需装权重后测。
 2. 后端只有 ORT CPU EP；DirectML、Core ML、Vulkan 仍为 `IVP_AI_BACKEND_*` 里的占位，`Resolve*` 时会显式回 `UNSUPPORTED`。
-3. 分块尺寸/重叠是宿主手工参数，未做显存自适应（P1 按 `IvpAiModelInfo.vramBytes` 推算）。
+3. 显存预算目前只约束"会话个数"（`max_vram_mb` / 权重文件大小），不约束单块激活峰值；按 `IvpAiModelInfo.vramBytes` 做更细的自适应仍是 P1。
 4. 批量 AI 模式（`batch_ai.cpp`）未做；当前只覆盖单图 `Operation > AI`。
+
+### 12.4 P0 收口（第三轮迭代）
+
+第一轮 P0 把链路跑通，本轮把三处"能用但不好用"的地方补齐：参数默认值不再硬编码、取消与显存能落到边界、耗时对用户可见。
+
+| 侧 | 文件 | 内容 |
+|---|---|---|
+| 插件 | `src/ai_backend.h` / `src/ai_ops.cpp` | `TileRequest.maxVramMb` 从 `IvpAiConfig.max_vram_mb` 透传：预算属于"后端能留几份权重"，不该只是一句备注 |
+| 插件 | `src/backend_ort.cpp` | `BudgetedSessions()`：预算 0 或权重大小未知 → 沿用 2 槽；权重本身超预算 → 回 `IVP_STATUS_OUT_OF_MEMORY` 并给出"需要多于 X MB"的可读原因；否则按 `预算 / (权重 × 2)` 夹到 `[1, 2]`，建会话前先按该上限驱逐 |
+| 插件 | `tests/ai_core_test.cpp` | `TestOrtAcceptance()` 增加预算用例：`max_vram_mb = 1` 时推理结果必须与不设预算时逐字节相同 —— 预算只影响会话留存，不影响像素 |
+| 宿主 | `ImageViewApp/app/ai_job.h` / `ai_job.cpp` | `AiSettings.tileSize` 默认 0、`overlap` 默认 -1，语义为"跟随模型"；`needsManifest` 把三种情况（倍率未知 / 块尺寸未知 / 重叠未知）合并成一次 `IVP_OP_QUERY_MODELS`；`kDefaultAiTileSize` 成为唯一兜底常量；halo 仍夹到 `[0, tileSize/2]` |
+| 宿主 | `ImageViewApp/app/ai_job.h` / `ai_job.cpp` | 新增 `AiTiming` + `SnapshotTiming()`（mutex 保护）：块数、平均每块毫秒、总耗时；块失败时若已 `Cancelled()` 则按 CANCELLED 收尾，而不是把取消报成推理失败 |
+| 宿主 | `ImageViewApp/app/ai_window.cpp` | Tile Size / Overlap 输入框接受 0 / -1 并回显生效值（"模型建议值（N 像素），共 M 块"）；新增 Precision（FP16 置灰，仅 GPU 后端可用）与 Max VRAM（0 = 插件自管）；取消按钮额外调 `ImagePluginClient::CancelCurrent()` 打断在飞的块；进度区与结果表显示块数与每块耗时 |
+| 宿主 | `ImageViewApp/app/image_loader.h` | `ImageContext` 的默认值同步为 `aiTileSize = 0` / `aiOverlap = -1`，新增 `aiMaxVramMb` |
+| 宿主 | `ImageViewApp/res/i18n_zh_CN.lang` | 新增精度、显存上限、模型建议值、块耗时等中文条目 |
+
+统计窗口不需要改：`plugin_perf.cpp` 的插件性能面板本就按 op 名遍历快照，插件侧 `perf_registry` 已用 `ai.superres` / `ai.denoise` 命名，AI 行会自然出现；本轮补充的是**宿主侧**耗时，两者互补。

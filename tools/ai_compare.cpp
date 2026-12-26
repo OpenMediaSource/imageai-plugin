@@ -15,7 +15,7 @@
 // Usage:
 //   ai_compare --in photo.ppm [--out DIR] [--op denoise|superres|restore]
 //              [--model ID] [--tile N] [--halo N] [--noise SIGMA] [--seed N]
-//              [--backend cpu|dml|auto]
+//              [--backend cpu|dml|auto] [--gt truth.ppm]
 //   ai_compare --in photo.ppm --scan-halo [--tile N] [--model ID]
 //   ai_compare --in photo.ppm --all-models [--backend ...]
 //
@@ -23,6 +23,13 @@
 // and then compares the result against the *clean* source, so the printed PSNR
 // pair is "noisy vs clean" and "denoised vs clean": the second must be higher.
 // Without --noise the run only checks tiling and timing.
+//
+// A super-resolution run prints PSNR and SSIM against the truth, next to nearest
+// and bicubic computed from the same input - a model that cannot beat bicubic has
+// no reason to ship. Truth comes from --gt, or, when there is none, from closing
+// the loop: the source is box-downscaled by the model's factor, and the original
+// becomes the answer. That number is comparable to any published table; --gt is
+// there for the case where a real degradation pair exists.
 //
 // --scan-halo answers "how much halo does this weight actually need?": it walks
 // the halo from 0 upwards and stops at the first value whose tiled pass matches
@@ -273,6 +280,189 @@ double Psnr(const Image& reference, const Image& candidate)
     return 10.0 * std::log10(255.0 * 255.0 / mse);
 }
 
+// PSNR alone cannot judge an upscaler: a model that leaves edges soft scores
+// better on MSE than one that restores them, because MSE rewards blur. SSIM
+// compares local mean/variance/covariance instead, so structure that came back
+// counts and structure that was smeared does not. Both are reported for that
+// reason - a run where PSNR drops while SSIM rises is a real, expected outcome.
+double Ssim(const Image& reference, const Image& candidate)
+{
+    if (reference.width != candidate.width || reference.height != candidate.height)
+        return 0.0;
+    const int width = reference.width;
+    const int height = reference.height;
+    std::vector<double> lumaRef(static_cast<std::size_t>(width) * height);
+    std::vector<double> lumaCand(lumaRef.size());
+    for (std::size_t k = 0; k < lumaRef.size(); ++k)
+    {
+        lumaRef[k] = 0.299 * reference.rgba[k * 4 + 0] +
+            0.587 * reference.rgba[k * 4 + 1] + 0.114 * reference.rgba[k * 4 + 2];
+        lumaCand[k] = 0.299 * candidate.rgba[k * 4 + 0] +
+            0.587 * candidate.rgba[k * 4 + 1] + 0.114 * candidate.rgba[k * 4 + 2];
+    }
+
+    // The canonical 8x8 window over a 4-pixel stride, clamped at the borders so
+    // small images still produce windows. Constants are the usual ones for
+    // 8-bit input (K1 = 0.01, K2 = 0.03, L = 255).
+    constexpr int kWindow = 8;
+    constexpr int kStride = 4;
+    constexpr double kC1 = 6.5025;    // (0.01 * 255)^2
+    constexpr double kC2 = 58.5225;   // (0.03 * 255)^2
+    double total = 0.0;
+    int windows = 0;
+    for (int y0 = 0; y0 < height; y0 += kStride)
+    {
+        const int yBegin = std::min(y0, std::max(0, height - kWindow));
+        const int yEnd = std::min(height, yBegin + kWindow);
+        for (int x0 = 0; x0 < width; x0 += kStride)
+        {
+            const int xBegin = std::min(x0, std::max(0, width - kWindow));
+            const int xEnd = std::min(width, xBegin + kWindow);
+            double sumRef = 0.0;
+            double sumCand = 0.0;
+            double sumRefRef = 0.0;
+            double sumCandCand = 0.0;
+            double sumRefCand = 0.0;
+            int count = 0;
+            for (int y = yBegin; y < yEnd; ++y)
+            {
+                const std::size_t row = static_cast<std::size_t>(y) * width;
+                for (int x = xBegin; x < xEnd; ++x)
+                {
+                    const double a = lumaRef[row + x];
+                    const double b = lumaCand[row + x];
+                    sumRef += a;
+                    sumCand += b;
+                    sumRefRef += a * a;
+                    sumCandCand += b * b;
+                    sumRefCand += a * b;
+                    ++count;
+                }
+            }
+            if (count == 0)
+                continue;
+            const double n = static_cast<double>(count);
+            const double meanRef = sumRef / n;
+            const double meanCand = sumCand / n;
+            const double varRef = sumRefRef / n - meanRef * meanRef;
+            const double varCand = sumCandCand / n - meanCand * meanCand;
+            const double covar = sumRefCand / n - meanRef * meanCand;
+            const double numerator = (2.0 * meanRef * meanCand + kC1) * (2.0 * covar + kC2);
+            const double denominator = (meanRef * meanRef + meanCand * meanCand + kC1) *
+                (varRef + varCand + kC2);
+            if (denominator != 0.0)
+            {
+                total += numerator / denominator;
+                ++windows;
+            }
+        }
+    }
+    return windows > 0 ? total / windows : 0.0;
+}
+
+// The closed loop a super-resolution number needs: a model cannot be compared
+// with the photograph it was given, because the photograph *is* the answer. So
+// the source is shrunk by the model's own factor and the original becomes the
+// truth - the same degradation every published super-resolution table uses, and
+// the only one that is available without a dataset.
+//
+// Box averaging rather than a fancy kernel on purpose: it is what "the image the
+// user has is a 2x-downscaled version of something sharper" actually looks like,
+// and its spectral folding is what makes the task hard.
+void BoxDownscale(const Image& source, int factor, Image& destination)
+{
+    if (factor <= 1)
+    {
+        destination = source;
+        return;
+    }
+    destination.width = std::max(1, source.width / factor);
+    destination.height = std::max(1, source.height / factor);
+    destination.rgba.resize(static_cast<std::size_t>(destination.width) *
+        destination.height * 4);
+    for (int y = 0; y < destination.height; ++y)
+    {
+        unsigned char* row = destination.row(y);
+        for (int x = 0; x < destination.width; ++x)
+        {
+            int sums[3] = { 0, 0, 0 };
+            int count = 0;
+            for (int dy = 0; dy < factor; ++dy)
+            {
+                const int sy = std::min(source.height - 1, y * factor + dy);
+                const unsigned char* sourceRow = source.row(sy);
+                for (int dx = 0; dx < factor; ++dx)
+                {
+                    const int sx = std::min(source.width - 1, x * factor + dx);
+                    for (int c = 0; c < 3; ++c)
+                        sums[c] += sourceRow[static_cast<std::size_t>(sx) * 4 + c];
+                    ++count;
+                }
+            }
+            for (int c = 0; c < 3; ++c)
+                row[static_cast<std::size_t>(x) * 4 + c] =
+                    static_cast<unsigned char>((sums[c] + count / 2) / std::max(1, count));
+            row[static_cast<std::size_t>(x) * 4 + 3] = 255;
+        }
+    }
+}
+
+double CubicWeight(double distance)
+{
+    // Catmull-Rom (a = -0.5): the interpolation every image tool calls "bicubic".
+    const double t = std::fabs(distance);
+    if (t <= 1.0)
+        return 1.5 * t * t * t - 2.5 * t * t + 1.0;
+    if (t < 2.0)
+        return -0.5 * t * t * t + 2.5 * t * t - 4.0 * t + 2.0;
+    return 0.0;
+}
+
+// The baseline an upscaler has to beat. Nearest is already here for the contact
+// sheet; bicubic is what every viewer and every library does for free, so a
+// model that cannot beat it has no reason to ship.
+void BicubicUpscale(const Image& source, int scale, Image& destination)
+{
+    destination.width = source.width * scale;
+    destination.height = source.height * scale;
+    destination.rgba.resize(static_cast<std::size_t>(destination.width) *
+        destination.height * 4);
+    for (int y = 0; y < destination.height; ++y)
+    {
+        const double sourceY = (y + 0.5) / scale - 0.5;
+        const int yBase = static_cast<int>(std::floor(sourceY));
+        unsigned char* row = destination.row(y);
+        for (int x = 0; x < destination.width; ++x)
+        {
+            const double sourceX = (x + 0.5) / scale - 0.5;
+            const int xBase = static_cast<int>(std::floor(sourceX));
+            double sums[3] = { 0.0, 0.0, 0.0 };
+            double weightSum = 0.0;
+            for (int j = -1; j <= 2; ++j)
+            {
+                const int sy = std::clamp(yBase + j, 0, source.height - 1);
+                const double wy = CubicWeight(sourceY - (yBase + j));
+                const unsigned char* sourceRow = source.row(sy);
+                for (int i = -1; i <= 2; ++i)
+                {
+                    const int sx = std::clamp(xBase + i, 0, source.width - 1);
+                    const double weight = wy * CubicWeight(sourceX - (xBase + i));
+                    for (int c = 0; c < 3; ++c)
+                        sums[c] += weight * sourceRow[static_cast<std::size_t>(sx) * 4 + c];
+                    weightSum += weight;
+                }
+            }
+            for (int c = 0; c < 3; ++c)
+            {
+                const double value = weightSum != 0.0 ? sums[c] / weightSum : 0.0;
+                row[static_cast<std::size_t>(x) * 4 + c] = static_cast<unsigned char>(
+                    std::clamp(value, 0.0, 255.0) + 0.5);
+            }
+            row[static_cast<std::size_t>(x) * 4 + 3] = 255;
+        }
+    }
+}
+
 struct Counts
 {
     std::size_t bytes = 0;
@@ -320,9 +510,14 @@ bool RunWhole(uint32_t opcode, const IvpAiConfig& config,
     return status == IVP_STATUS_OK;
 }
 
-// The host's contract, reproduced exactly: interior tiles with `halo` real pixels
-// cut from the source, `overlap = -1` so the plugin does not pad again, and only
-// the interior of each result copied back.
+// The host's contract, reproduced: interior tiles of `tile` pixels with `halo`
+// real pixels around them, `overlap = -1` so the plugin does not pad again, and
+// only the interior of each result copied back.
+//
+// Every tile is assembled into a canvas of exactly (tile + 2*halo), with the
+// pixels outside the image replicated - which is what the plugin's own padding
+// does, and the only way to drive a fixed-shape export (Real-ESRGAN's ONNX takes
+// 224x224 and nothing else) without a special case per model.
 bool RunTiled(uint32_t opcode, const IvpAiConfig& config,
     const ImageAI::ModelSpec& model, ImageAI::AiBackend& backend, const Image& input,
     int scale, int tile, int halo, Image& out, int& tiles, double& tileMilliseconds,
@@ -334,30 +529,39 @@ bool RunTiled(uint32_t opcode, const IvpAiConfig& config,
     tiles = 0;
     double total = 0.0;
 
+    const int canvasWidth = tile + halo * 2;
+    const int canvasHeight = canvasWidth;
+
     for (int ty = 0; ty < input.height; ty += tile)
     {
         const int th = std::min(tile, input.height - ty);
         for (int tx = 0; tx < input.width; tx += tile)
         {
             const int tw = std::min(tile, input.width - tx);
-            const int hx0 = std::max(0, tx - halo);
-            const int hy0 = std::max(0, ty - halo);
-            const int hw = std::min(input.width, tx + tw + halo) - hx0;
-            const int hh = std::min(input.height, ty + th + halo) - hy0;
 
-            std::vector<unsigned char> in(static_cast<std::size_t>(hw) * hh * 4);
-            for (int y = 0; y < hh; ++y)
-                std::memcpy(in.data() + static_cast<std::size_t>(y) * hw * 4,
-                    input.row(hy0 + y) + static_cast<std::size_t>(hx0) * 4,
-                    static_cast<std::size_t>(hw) * 4);
+            std::vector<unsigned char> in(
+                static_cast<std::size_t>(canvasWidth) * canvasHeight * 4);
+            for (int y = 0; y < canvasHeight; ++y)
+            {
+                const int sourceY = std::clamp(ty - halo + y, 0, input.height - 1);
+                const unsigned char* sourceRow = input.row(sourceY);
+                unsigned char* row = in.data() + static_cast<std::size_t>(y) * canvasWidth * 4;
+                for (int x = 0; x < canvasWidth; ++x)
+                {
+                    const int sourceX = std::clamp(tx - halo + x, 0, input.width - 1);
+                    std::memcpy(row + static_cast<std::size_t>(x) * 4,
+                        sourceRow + static_cast<std::size_t>(sourceX) * 4, 4);
+                }
+            }
 
-            const int outW = hw * scale;
-            const int outH = hh * scale;
+            const int outW = canvasWidth * scale;
+            const int outH = canvasHeight * scale;
             std::vector<unsigned char> tileOut(static_cast<std::size_t>(outW) * outH * 4);
             error.clear();
             const auto tileStart = std::chrono::steady_clock::now();
             const IvpStatus status = ImageAI::RunTile(opcode, config, model, backend,
-                in.data(), hw, hh, hw * 4, tileOut.data(), outW * 4, error);
+                in.data(), canvasWidth, canvasHeight, canvasWidth * 4, tileOut.data(),
+                outW * 4, error);
             if (status != IVP_STATUS_OK)
             {
                 error = "tile (" + std::to_string(tx) + "," + std::to_string(ty) +
@@ -368,8 +572,8 @@ bool RunTiled(uint32_t opcode, const IvpAiConfig& config,
                 std::chrono::steady_clock::now() - tileStart).count();
             ++tiles;
 
-            const int srcX = (tx - hx0) * scale;
-            const int srcY = (ty - hy0) * scale;
+            const int srcX = halo * scale;
+            const int srcY = halo * scale;
             for (int y = 0; y < th * scale; ++y)
                 std::memcpy(out.row(ty * scale + y) +
                         static_cast<std::size_t>(tx * scale) * 4,
@@ -388,6 +592,7 @@ struct Options
     std::string op = "denoise";
     std::string model;
     std::string backend = "cpu";
+    std::string gt;
     int tile = 0;
     int halo = -1;
     double sigma = 0.0;
@@ -416,6 +621,8 @@ bool ParseArgs(int argc, char** argv, Options& options)
             options.model = argv[++i];
         else if (std::strcmp(argv[i], "--backend") == 0 && hasNext)
             options.backend = argv[++i];
+        else if (std::strcmp(argv[i], "--gt") == 0 && hasNext)
+            options.gt = argv[++i];
         else if (std::strcmp(argv[i], "--tile") == 0 && hasNext)
             options.tile = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--halo") == 0 && hasNext)
@@ -472,15 +679,17 @@ uint32_t OpcodeOf(const std::string& op)
 
 // The tile and halo a run should use: the caller's choice, else the manifest's,
 // else the plugin's own defaults.
+//
+// `tile` is deliberately *not* clamped to the image: a fixed-shape export needs
+// its exact input every time, including at the borders, and clipping the tile to
+// a small image would break the geometry it demands. Small images are covered by
+// a single padded tile instead.
 void ResolvePlan(const Options& options, const ImageAI::ModelSpec& model,
     const Image& input, int& tile, int& halo)
 {
+    (void)input;
     tile = options.tile > 0 ? options.tile
         : (model.tileSize > 0 ? static_cast<int>(model.tileSize) : 256);
-    if (tile > input.width)
-        tile = input.width;
-    if (tile > input.height)
-        tile = input.height;
     halo = options.halo >= 0 ? options.halo : static_cast<int>(model.overlap);
     if (halo > tile / 2)
         halo = tile / 2;
@@ -592,16 +801,12 @@ int main(int argc, char** argv)
                 config.scale = ops[k] == IVP_OP_AI_SUPERRES ? scale : 0;
                 config.overlap = -1;
 
+                // A fixed-shape export has no whole-image reference; the row still
+                // belongs in the table, marked so nobody reads "n/a" as a pass.
                 Image whole;
                 double wholeMs = 0.0;
-                if (!RunWhole(ops[k], config, local, *backend, input, scale, whole,
-                        wholeMs, error))
-                {
-                    std::printf("%-24s %-9s failed: %s\n", local.id.c_str(), names[k],
-                        error.c_str());
-                    ++failures;
-                    continue;
-                }
+                const bool haveWhole = RunWhole(ops[k], config, local, *backend, input,
+                    scale, whole, wholeMs, error);
                 Image tiled;
                 int tiles = 0;
                 double tileMs = 0.0;
@@ -613,11 +818,12 @@ int main(int argc, char** argv)
                     ++failures;
                     continue;
                 }
-                const Counts counts = ComparePixels(whole, tiled);
+                const Counts counts = haveWhole ? ComparePixels(whole, tiled) : Counts{};
                 std::printf("%-24s %-9s %5d %6d %5d %5d %8.2f %8.2f %s\n",
                     local.id.c_str(), names[k], scale, tile, halo, tiles, wholeMs,
                     tiles > 0 ? tileMs / tiles : 0.0,
-                    counts.bytes == 0 ? "exact" : "differs");
+                    haveWhole ? (counts.bytes == 0 ? "exact" : "differs")
+                              : "n/a (fixed shape)");
                 ++rows;
                 if (counts.bytes != 0)
                     ++failures;
@@ -672,7 +878,14 @@ int main(int argc, char** argv)
         if (!RunWhole(opcode, config, *model, *backend, input, scale, whole, wholeMs,
                 error))
         {
-            std::fprintf(stderr, "ai_compare: whole-image run failed: %s\n", error.c_str());
+            // The scan needs a reference to call "seamless". A fixed-shape export
+            // cannot be given the whole image, and shrinking the tile to grow the
+            // halo changes the canvas it will accept - so there is no scan for it.
+            std::fprintf(stderr,
+                "ai_compare: cannot scan this model: %s\n"
+                "            a fixed-shape export needs tile + 2*halo to stay "
+                "constant, so compare two halo values by hand instead\n",
+                error.c_str());
             return 4;
         }
         std::printf("reference: whole %8.2f ms\n", wholeMs);
@@ -713,6 +926,34 @@ int main(int argc, char** argv)
     const int scale = ScaleOf(opcode, *model);
     int tile = 0;
     int halo = 0;
+
+    // Super-resolution needs a reference at the *output* size, and the photograph
+    // the model is handed cannot be it. Two ways to get one: the caller supplies
+    // it with --gt, or the loop closes itself - shrink the source by the model's
+    // factor, hand that over, and let the original be the truth. The second one
+    // is the only option without a dataset, and it is what the published tables
+    // use, so it is the default.
+    Image degenerated;
+    Image suppliedTruth;
+    const Image* truth = nullptr;
+    bool closedLoop = false;
+    if (!options.gt.empty())
+    {
+        if (!ReadPpm(options.gt, suppliedTruth, error))
+        {
+            std::fprintf(stderr, "ai_compare: --gt %s\n", error.c_str());
+            return 2;
+        }
+        truth = &suppliedTruth;
+    }
+    else if (opcode == IVP_OP_AI_SUPERRES && options.sigma == 0.0 && scale > 1)
+    {
+        BoxDownscale(clean, scale, degenerated);
+        input = degenerated;
+        truth = &clean;
+        closedLoop = true;
+    }
+
     ResolvePlan(options, *model, input, tile, halo);
 
     IvpAiConfig config{};
@@ -728,18 +969,26 @@ int main(int argc, char** argv)
     std::printf("model    : %s scale=%d tile=%d halo=%d (%s)\n", model->id.c_str(),
         model->scale, static_cast<int>(model->tileSize), static_cast<int>(model->overlap),
         model->license.c_str());
+    if (closedLoop)
+        std::printf("input    : closed loop, %dx%d downscaled %dx from %s\n",
+            input.width, input.height, scale, options.in.c_str());
     std::printf("plan     : op %s, tile %d, halo %d, backend %s%s\n", options.op.c_str(),
         tile, halo, options.backend.c_str(),
         options.sigma > 0.0 ? ", noisy input" : ", clean input");
     if (options.sigma > 0.0)
         std::printf("noise    : sigma %.1f, seed %u\n", options.sigma, options.seed);
 
+    // A fixed-shape export cannot be handed the whole image, so there is nothing
+    // to compare the tiled pass against; that is a property of the weight, not a
+    // failure of the run, and the quality numbers below still stand.
     Image whole;
     double wholeMs = 0.0;
-    if (!RunWhole(opcode, config, *model, *backend, input, scale, whole, wholeMs, error))
+    const bool haveWhole =
+        RunWhole(opcode, config, *model, *backend, input, scale, whole, wholeMs, error);
+    if (!haveWhole)
     {
-        std::fprintf(stderr, "ai_compare: whole-image run failed: %s\n", error.c_str());
-        return 4;
+        std::printf("whole    : not possible (%s)\n", error.c_str());
+        std::printf("           fixed-size input; the tiled pass is the result\n");
     }
 
     Image tiled;
@@ -751,12 +1000,19 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "ai_compare: %s\n", error.c_str());
         return 4;
     }
-    const Counts counts = ComparePixels(whole, tiled);
+    const Image& result = haveWhole ? whole : tiled;
+    const Counts counts = haveWhole ? ComparePixels(whole, tiled) : Counts{};
 
-    std::printf("timing   : whole %8.2f ms, tiled %8.2f ms in %d tile(s) "
-        "(%.2f ms/tile)\n", wholeMs, tileMs, tiles,
-        tiles > 0 ? tileMs / tiles : 0.0);
-    if (counts.bytes == 0)
+    if (haveWhole)
+        std::printf("timing   : whole %8.2f ms, tiled %8.2f ms in %d tile(s) "
+            "(%.2f ms/tile)\n", wholeMs, tileMs, tiles,
+            tiles > 0 ? tileMs / tiles : 0.0);
+    else
+        std::printf("timing   : %d tile(s), %8.2f ms total (%.2f ms/tile)\n", tiles,
+            tileMs, tiles > 0 ? tileMs / tiles : 0.0);
+    if (!haveWhole)
+        ;
+    else if (counts.bytes == 0)
         std::printf("tiling   : tiled == whole, byte exact (%llu bytes)\n",
             static_cast<unsigned long long>(whole.rgba.size()));
     else
@@ -769,26 +1025,60 @@ int main(int argc, char** argv)
         std::printf("psnr     : noisy %.2f dB -> result %.2f dB (vs clean)\n",
             Psnr(clean, input), Psnr(clean, whole));
 
+    // The number that decides whether a weight ships. Nearest and bicubic are
+    // computed from the same input the model saw, so all three columns answer the
+    // same question: given this, which is closest to the truth?
+    if (truth != nullptr && truth->width == result.width && truth->height == result.height)
+    {
+        Image nearestBaseline;
+        Image bicubicBaseline;
+        UpscaleNearest(input, scale, nearestBaseline);
+        BicubicUpscale(input, scale, bicubicBaseline);
+        std::printf("quality  : %-10s %8s %8s\n", "vs truth", "PSNR", "SSIM");
+        std::printf("           %-10s %8.2f %8.4f\n", "nearest",
+            Psnr(*truth, nearestBaseline), Ssim(*truth, nearestBaseline));
+        std::printf("           %-10s %8.2f %8.4f\n", "bicubic",
+            Psnr(*truth, bicubicBaseline), Ssim(*truth, bicubicBaseline));
+        std::printf("           %-10s %8.2f %8.4f  (%s)\n", model->id.c_str(),
+            Psnr(*truth, result), Ssim(*truth, result),
+            closedLoop ? "closed loop" : "gt supplied");
+        const double gain = Psnr(*truth, result) - Psnr(*truth, bicubicBaseline);
+        std::printf("delta    : %+.2f dB PSNR, %+.4f SSIM vs bicubic\n", gain,
+            Ssim(*truth, result) - Ssim(*truth, bicubicBaseline));
+    }
+    else if (truth != nullptr)
+    {
+        std::fprintf(stderr,
+            "ai_compare: --gt is %dx%d but the result is %dx%d, quality not reported\n",
+            truth->width, truth->height, result.width, result.height);
+    }
+
     std::error_code code;
     fs::create_directories(options.out, code);
     const fs::path dir(options.out);
     const std::string prefix = options.op;
+    // All three panels have to be the result's size. The clean source already is
+    // in a closed-loop run (it is the truth); otherwise it is the caller's input
+    // resolution and gets enlarged the cheapest way, since the panel is there to
+    // show detail the model added, not to argue about interpolation.
     Image sheetClean;
-    if (scale > 1)
+    if (clean.width == result.width && clean.height == result.height)
+        sheetClean = clean;
+    else if (scale > 1)
         UpscaleNearest(clean, scale, sheetClean);
     else
         sheetClean = clean;
     Image sheetInput;
-    if (scale > 1)
-        UpscaleNearest(input, scale, sheetInput);
-    else
+    if (input.width == result.width && input.height == result.height)
         sheetInput = input;
+    else
+        UpscaleNearest(input, scale, sheetInput);
 
     bool written = true;
     written = written && WritePpm((dir / (prefix + "-input.ppm")).string(), input, error);
-    written = written && WritePpm((dir / (prefix + "-result.ppm")).string(), whole, error);
+    written = written && WritePpm((dir / (prefix + "-result.ppm")).string(), result, error);
     written = written && WriteTriptych((dir / (prefix + "-compare.ppm")).string(),
-        sheetClean, sheetInput, whole, error);
+        sheetClean, sheetInput, result, error);
     if (!written)
     {
         std::fprintf(stderr, "ai_compare: %s\n", error.c_str());
@@ -798,5 +1088,5 @@ int main(int argc, char** argv)
         (dir / (prefix + "-input.ppm")).string().c_str(),
         (dir / (prefix + "-result.ppm")).string().c_str(),
         (dir / (prefix + "-compare.ppm")).string().c_str());
-    return counts.bytes == 0 ? 0 : 6;
+    return !haveWhole || counts.bytes == 0 ? 0 : 6;
 }

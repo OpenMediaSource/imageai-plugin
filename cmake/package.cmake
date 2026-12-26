@@ -34,17 +34,30 @@ file(WRITE "${_stage}/SHA256SUMS.txt" "${_plugin_hash}  ${_plugin_name}\n")
 # The engine is a separate runtime library the plugin loads from its own
 # directory at run time. Without it the bundle installs fine and then answers
 # NOT_AVAILABLE for every call, so it ships in the same zip and is hashed with
-# the plugin.
+# the plugin. ORT_DIR names the distribution the build used; every runtime DLL it
+# carries is copied, because onnxruntime.dll alone cannot open a DirectML session
+# (the provider and its shared library are separate files).
+set(_runtime_files "")
 if(DEFINED RUNTIME_FILE AND RUNTIME_FILE)
-    if(NOT EXISTS "${RUNTIME_FILE}")
-        message(FATAL_ERROR "RUNTIME_FILE does not exist: '${RUNTIME_FILE}'")
-    endif()
-    file(COPY "${RUNTIME_FILE}" DESTINATION "${_stage}")
-    file(SHA256 "${RUNTIME_FILE}" _runtime_hash)
-    get_filename_component(_runtime_name "${RUNTIME_FILE}" NAME)
+    list(APPEND _runtime_files "${RUNTIME_FILE}")
+endif()
+if(DEFINED ORT_DIR AND ORT_DIR)
+    foreach(_name onnxruntime.dll DirectML.dll onnxruntime_providers_shared.dll
+            libonnxruntime.so libonnxruntime.dylib)
+        if(EXISTS "${ORT_DIR}/${_name}")
+            list(APPEND _runtime_files "${ORT_DIR}/${_name}")
+        endif()
+    endforeach()
+endif()
+list(REMOVE_DUPLICATES _runtime_files)
+
+foreach(_file IN LISTS _runtime_files)
+    file(COPY "${_file}" DESTINATION "${_stage}")
+    file(SHA256 "${_file}" _runtime_hash)
+    get_filename_component(_runtime_name "${_file}" NAME)
     file(APPEND "${_stage}/SHA256SUMS.txt"
         "${_runtime_hash}  ${_runtime_name}\n")
-endif()
+endforeach()
 
 set(_archive "${OUTPUT_ROOT}/${PACKAGE_NAME}.zip")
 file(REMOVE "${_archive}")

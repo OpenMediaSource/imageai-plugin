@@ -17,7 +17,10 @@ model that crashes the sandbox cannot take the viewer down with it.
 | Contract (`IVP_OP_AI_*`, `IvpAiConfig`, `IVP_OP_QUERY_MODELS`, `ai.h`) | implemented, `sdk-v1.5.0` |
 | Plugin ABI entry, dispatch, model manifest, perf snapshot | implemented |
 | Tile padding / crop / alpha handling | implemented and unit tested |
-| Inference backend | ONNX Runtime CPU EP (`src/backend_ort.cpp`); DirectML/Core ML/Vulkan are reported as unsupported |
+| Inference backend | ONNX Runtime CPU EP (`src/backend_ort.cpp`), plus the DirectML EP **when the loaded runtime exports it**; `IVP_AI_BACKEND_AUTO` picks the fastest of those two. FP16 needs DirectML. Core ML / Vulkan are reported as unsupported |
+| Manifest constraints | `min_width`/`min_height`/`max_width`/`max_height` are enforced against the padded tile the engine actually sees |
+| Weight integrity | `sha256` in the manifest is verified when the registry loads; a mismatch marks the model uninstalled with a reason instead of serving pixels |
+| Warmup | `IvpAiConfig.warmup` runs one extra inference on a freshly created session (cost, not pixels) |
 | Matting / inpaint / segment / caption | reserved, not advertised |
 
 A build without the runtime (`third_party/onnxruntime` missing) links
@@ -35,12 +38,15 @@ src/
   backend_null.cpp          the "no engine" backend (compiled only without ONNX Runtime)
   backend_ort.cpp           ONNX Runtime CPU backend: loader, session LRU, RGBA<->tensor
   ai_ops.h/.cpp             config validation and one tile: pad -> run -> crop
-  model_registry.h/.cpp     models.conf parsing and the IVP_OP_QUERY_MODELS blob
+  model_registry.h/.cpp     models.conf parsing, sha256 verification and the IVP_OP_QUERY_MODELS blob
+  sha256.h/.cpp             FIPS 180-4 SHA-256 (file and memory), no platform crypto dependency
   perf_registry.h/.cpp      IVP_OP_QUERY_PERF aggregates
   plugin_paths.h/.cpp       where models.conf and the runtime library live
-tests/ai_core_test.cpp      headless tests: manifest, tiling, perf, real inference
-tools/fetch_onnxruntime.ps1 fetch the ONNX Runtime distribution from NuGet
-tools/make_test_model.py    generate the tiny 2x ONNX fixture used by the tests
+tests/ai_core_test.cpp      headless tests: manifest, tiling, perf, sha256, real inference
+tools/fetch_onnxruntime.ps1 fetch the ONNX Runtime distribution from NuGet (-Provider cpu|dml)
+tools/fetch_models.ps1      download/copy the weights in models.conf and verify their sha256
+tools/make_test_model.py    generate the tiny ONNX fixtures used by the tests
+tools/ai_compare.cpp        real-photo diagnostics: PSNR, tiled-vs-whole, halo scan, all models
 tools/ai_smoke.cpp          end-to-end check of the built library through the plugin ABI
 cmake/package.cmake         release bundle
 cmake/plugins.conf.example  how ImageViewer's manifest refers to this plugin
@@ -56,6 +62,7 @@ git submodule update --init --recursive
 # ONNX Runtime (git-ignored, ~110 MB package -> headers + one runtime library)
 pwsh tools/fetch_onnxruntime.ps1            # win-x64 cpu, 1.20.1
 pwsh tools/fetch_onnxruntime.ps1 -Platform linux-x64
+pwsh tools/fetch_onnxruntime.ps1 -Provider dml   # third_party/onnxruntime-dml + DirectML.dll
 
 cmake -S . -B build-win-x64 -G "Visual Studio 17 2022" -A x64
 cmake --build build-win-x64 --config Release
@@ -135,6 +142,32 @@ Only commercially usable licenses may be bundled: no `CC BY-NC`, no
 research-only weights. Such models can still be dropped in by hand — the
 manifest simply records their license.
 
+`pwsh tools/fetch_models.ps1` reads the `url` and `sha256` of each entry and
+either downloads or copies the weights into `tests/models` (or `-ModelsDir`), so
+a checkout can be brought to a runnable state with one command. Verification also
+happens at load time, which is the one that matters: a weight swapped in by hand
+or truncated mid-download produces plausible-looking pixels, and the hash is the
+only thing that tells them apart.
+
+## Diagnostics on a real photograph
+
+`imageai_compare` runs the same `ImageAI::RunTile` the plugin calls, on a PPM, and
+prints the numbers worth keeping:
+
+```bash
+ffmpeg -i photo.jpg -pix_fmt rgb24 photo.ppm
+imageai_compare --in photo.ppm --out compare --op denoise --noise 12 --seed 7
+imageai_compare --in photo.ppm --scan-halo --op denoise --tile 256
+imageai_compare --in photo.ppm --all-models --backend dml
+```
+
+`--scan-halo` walks the halo from zero and reports the first width whose tiled
+pass matches the untiled one byte for byte — that is the number the manifest's
+`overlap` should carry. `--all-models` does the same for every installed model
+and every op it declares, as one table: one command to confirm no model leaves a
+seam. Neither is registered in `ctest`: they need a photograph and a judgement
+call, not an assertion.
+
 ## Install into ImageViewer
 
 Merge the `[imageai]` section from `cmake/plugins.conf.example` into
@@ -149,6 +182,11 @@ three.
 cmake --build build-win-x64 --config Release --target package_imageai_plugin
 # -> build-win-x64/dist/imageai-plugin-win-x64-<version>.zip
 ```
+
+When the configured `IMAGEAI_ORT_DIR` carries `DirectML.dll`, the bundle is named
+`...-<version>-dml.zip` and ships that DLL too: the plugin binary is identical, but
+the runtime it loads is not, and only one of the two runs on a machine without a
+usable GPU. `SHA256SUMS.txt` inside the bundle lists every file it carries.
 
 ## License
 

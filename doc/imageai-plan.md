@@ -298,3 +298,72 @@ P0 剩余（契约与骨架之后的部分）已在同一轮里补齐，明细�
 留档口径：权重与 PPM/PNG 都是本地生成物（`tests/models` 与构建目录都在 `.gitignore` 里），仓库只存生成器与本节的数字；换夹具或换图按上面的命令重跑即可得到新数字。
 
 `denoise-gauss3` 是**基线**而非产品权重：它证明 1:1 路径、邻域契约与分块算术成立，并给出一个可比较的下限。真实去噪质量仍需装训练过的权重后再测（见 §12.3 遗留 1）。
+
+## 13. P1 插件侧迭代（第五轮迭代）
+
+范围约束：本轮**只改插件仓库**，`ImageViewer` 宿主不参与（面板、菜单、结果载入都留到 App 阶段）。P1 的目标是把「能跑」变成「可信」：后端可选、清单里写的尺寸真有约束力、权重能被验证、自检能给出数字。
+
+### 13.1 后端：DirectML 与 FP16
+
+| 文件 | 内容 |
+|---|---|
+| `src/backend_ort.cpp` | 新增 `AvailableProviders()` / `HasProvider()`（对 `Ort::GetAvailableProviders()` 懒加载缓存）；`DmlEntryPoint()` 从已加载的 `onnxruntime.dll` 里 `ResolveSymbol("OrtSessionOptionsAppendExecutionProvider_DML")`；`AppendDmlProvider()` 调该入口、失败时把 `GetErrorMessage()` 拷成 `std::string`；`ResolveBackend()` 实现 `AUTO`（有 DML 用 DML，否则 CPU）/ 显式 `CPU` / 显式 `DML`（缺则报错，**不静默降级**）；`SupportedBackends()` 按入口是否存在返回 DML 位；`BuildSessionKey()` 改用「实际会运行的 provider」，使 `AUTO` 与显式 `CPU` 共享同一会话 |
+
+关键设计：DML 能力是**运行时文件的属性**而不是编译期开关。ORT 头文件里没有 `AppendExecutionProvider_DML`（只有 CUDA/ROCM/OpenVINO 等），所以只能取动态符号；同一个 `imageai_plugin.dll` 对 CPU-only 与 DML 版运行库都能工作，`AUTO` 的语义就是 SDK 里写的「本构建最快的 provider」。
+
+FP16：只有实际后端为 DML 时才允许 `precision = FP16`，否则 `IVP_STATUS_UNSUPPORTED`（CPU provider 跑 fp32）；`precision` 越界回 `INVALID_ARGUMENT`。
+
+### 13.2 清单尺寸约束与 warmup
+
+| 文件 | 内容 |
+|---|---|
+| `src/ai_ops.h` / `src/ai_ops.cpp` | 新增导出 `CheckModelGeometry()`：`tile WxH` 低于模型 `min_width/min_height` 或高于 `max_width/max_height` → `IVP_STATUS_INVALID_ARGUMENT`，文案指明该调大还是调小 tile。校验点在算出 `paddedWidth/paddedHeight` **之后**——约束作用于引擎真正看到的尺寸，而不是调用方传入的尺寸 |
+| `src/ai_backend.h` / `src/ai_ops.cpp` | `TileRequest` 增 `warmup`，`RunTile` 从 `config.warmup` 透传 |
+| `src/backend_ort.cpp` | `Acquire()` 增 `created` 出参；`Run()` 的推理主体抽成 `runOnce()` lambda，新建会话且 `warmup != 0` 时跑两遍——只改时间不改像素，把 DML 的首次算子编译/图优化成本挡在用户第一次拖动之外 |
+
+### 13.3 权重 SHA256 与下载工具
+
+| 文件 | 内容 |
+|---|---|
+| `src/sha256.h` / `src/sha256.cpp`（新） | FIPS 180-4 实现，`Sha256Hex()` 与 `Sha256File()`（64 KB 分块，2 GB 权重不进内存）。手写而不引 OpenSSL/BCrypt：便携包 + 静态 CRT，不想为一个函数拖平台分支 |
+| `src/model_registry.cpp` / `.h` | `installed` 判定后追加哈希校验：`sha256` 非空且不匹配 → `installed = false`，`reason` 给出期望值前缀与实际值；哈希读失败 → `reason` 指明无法哈希 |
+| `tools/fetch_models.ps1`（新） | 读 `models.conf`，按 `[model]` 的 `url`（http(s) 或本地路径）与 `sha256` 下载/复制并校验；支持 `-ModelsDir` / `-Only` / `-Force`；不匹配则删除下载物并 `exit 1` |
+
+理由：截断的下载或被人替换的权重会产出**看起来合理**的像素，哈希是唯一能区分的信号；把校验放在装载而不是下载，是因为权重也可能被直接拷进目录。
+
+### 13.4 构建与自检工具
+
+| 文件 | 内容 |
+|---|---|
+| `CMakeLists.txt` | `imageai_core` 加 `src/sha256.cpp`；新增 `IMAGEAI_RUNTIME_FILES`（onnxruntime 必需 + `DirectML.dll` / `onnxruntime_providers_shared.dll` 存在即加）与 `imageai_stage_runtime()` 函数，替换四处手写 POST_BUILD；`package_imageai_plugin` 改传 `-DORT_DIR=` |
+| `cmake/package.cmake` | 按 `ORT_DIR` 收集运行时 DLL（含 `libonnxruntime.so` / `.dylib`），逐个复制进 dist 并写入 `SHA256SUMS.txt`；`-DRUNTIME_FILE=` 保留兼容 |
+| `tools/fetch_onnxruntime.ps1` | 新增 `-Provider cpu\|dml`；DML 时包名切 `microsoft.ml.onnxruntime.directml`、目录切 `third_party/onnxruntime-dml`，并额外取 `Microsoft.AI.DirectML 1.15.2` 的 `DirectML.dll`（该 nupkg 不含它，缺它 session 建不起来） |
+| `tools/ai_compare.cpp` | 分块/整图循环抽成 `RunWhole` / `RunTiled`；新增 `--scan-halo`（halo 从 0 递增，报首个逐字节一致值）、`--all-models`（清单内每个模型 × 每个声明的 op 出一张汇总表）、`--backend cpu\|dml\|auto`、`--op` 增加 `restore` |
+| `.gitignore` | 运行库按 provider 各一个目录：`third_party/onnxruntime/` 与 `third_party/onnxruntime-dml/` |
+
+`--scan-halo` 回答的是「这个权重到底要吃多宽的邻居」：halo 猜大了等于白算像素，猜小了就是接缝。`--all-models` 则是把「每模型无接缝」这一条一次性验完，输出 `exact` / `differs` 与整图、单块的耗时。
+
+### 13.5 验证记录
+
+`imageai_core_test`：CPU 版本打印 `backends 0x2`，DML 版本 `backends 0x6`（DML 会话真的建起来并跑通，不是只走拒绝分支）；两者 ctest 2/2 通过。新增断言覆盖 SHA256 的 FIPS 向量（空串 / `abc`）、哈希正确即 `installed` 与错一位即不 `installed`、三组几何边界、`warmup=1` 结果与普通结果逐字节相同、DML 实跑允许逐通道 ≤1 的舍入差（§8.8 不承诺 bit-exact）、DML 缺失时 `UNSUPPORTED` 且文案含 "DirectML"、`AUTO` 与 `CPU` 逐字节相同。
+
+`fetch_models.ps1` 离线自测：正确哈希 → 复制并报 `sha256 verified`；错误哈希 → 报 `sha256 mismatch`、删除下载物、`exit 1`。
+
+真实图自检（源图 `test_bridge.png`，ffmpeg 缩到 960×540）：
+
+| 项 | 结果 |
+|---|---|
+| `--scan-halo --op denoise --tile 256` | halo 0：12 块、10 014 字节不一致；halo 1：**逐字节一致** → `denoise-gauss3` 在 tile 256 下只需 halo 1（3×3 核，与 §12.5 反证互补） |
+| `--all-models`（CPU） | `tile-up2x` superres 2×、tile 64、halo 4、135 块、整图 76.37 ms / 0.53 ms 每块、exact；`denoise-gauss3` tile 256、halo 8、12 块、24.74 ms / 4.23 ms 每块、exact；2 行 0 失败 |
+| `--all-models --backend dml` | 同上两行同样 exact；整图 325.56 ms / 1.72 ms 每块与 210.50 ms / 5.43 ms 每块 |
+
+DML 在这两个小权重上比 CPU 慢：一次会话加十几到上百次推理，DML 的每次提交开销和队列同步占主导，模型本身只有一层卷积。数值正确性已经由同一张表证明，性能结论要等真实大权重和更大 tile 才有意义——这也是 §13.1 里 `AUTO` 只按 provider 可用性选、不按估算性能选的原因。
+
+### 13.6 未完成项
+
+| 项 | 状态 |
+|---|---|
+| P1-5 真实超分权重与质量基线 | 未做：需要可自由分发的真实 2×/4× 权重；此前 GitHub release 资产下载被拒、HuggingFace 不可达，`ai_compare` 目前只能用夹具出数字 |
+| P1-7 版本号与 dist | 版本已升 `0.2.0`，dist 与 tag 待明确指令 |
+
+后续 P2/P3 都要动 `image-plugin-sdk`（append-only，需升 `sdk-v1.6.0` 并同步各仓指针），按仓库习惯先出方案再实施；宿主侧改造（面板按 `vram_bytes` 预判可装性、结果载入当前窗口 A/B、`batch_ai`）在「只加插件功能」的约束下继续挂起。

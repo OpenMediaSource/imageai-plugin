@@ -7,6 +7,12 @@
 #
 #   pwsh tools/fetch_onnxruntime.ps1                       # win-x64 cpu, 1.20.1
 #   pwsh tools/fetch_onnxruntime.ps1 -Platform linux-x64 -Version 1.20.1
+#   pwsh tools/fetch_onnxruntime.ps1 -Provider dml -Destination third_party/onnxruntime-dml
+#
+# -Provider dml pulls microsoft.ml.onnxruntime.directml instead: a different
+# runtime file, the same headers. The plugin picks up DirectML from whatever
+# onnxruntime.dll sits beside it, so switching providers is a packaging choice,
+# not a rebuild of this repository.
 #
 # The result lands in third_party/onnxruntime (git-ignored) and is what
 # -DIMAGEAI_ORT_DIR points at.
@@ -15,20 +21,26 @@ param(
     [string]$Version = "1.20.1",
     [ValidateSet("win-x64", "linux-x64")]
     [string]$Platform = "win-x64",
+    [ValidateSet("cpu", "dml")]
+    [string]$Provider = "cpu",
     [string]$Destination = ""
 )
 
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
-if ([string]::IsNullOrWhiteSpace($Destination))
+if (-not $PSBoundParameters.ContainsKey("Destination"))
 {
-    $Destination = Join-Path $root "third_party\onnxruntime"
+    # The two providers are separate runtime files; keeping them in separate
+    # directories means a build can be pointed at either without overwriting the
+    # one the other configuration is using.
+    $folder = if ($Provider -eq "dml") { "onnxruntime-dml" } else { "onnxruntime" }
+    $Destination = Join-Path $root "third_party\$folder"
 }
 
-$package = "microsoft.ml.onnxruntime"
+$package = if ($Provider -eq "dml") { "microsoft.ml.onnxruntime.directml" } else { "microsoft.ml.onnxruntime" }
 $url = "https://globalcdn.nuget.org/packages/$package.$Version.nupkg"
-$work = Join-Path ([IO.Path]::GetTempPath()) "imageai-ort-$Version"
+$work = Join-Path ([IO.Path]::GetTempPath()) "imageai-ort-$Provider-$Version"
 $nupkg = Join-Path $work "$package.$Version.nupkg"
 
 New-Item -ItemType Directory -Force -Path $work | Out-Null
@@ -57,8 +69,35 @@ Copy-Item -Path (Join-Path $includeDir "*.h") -Destination (Join-Path $Destinati
 $license = Join-Path $extract "LICENSE"
 if (Test-Path -LiteralPath $license) { Copy-Item -LiteralPath $license -Destination $Destination -Force }
 
+# The DirectML runtime package depends on Microsoft.AI.DirectML and does not carry
+# the provider's own DLL: without it beside onnxruntime.dll every session load
+# fails with a bare "cannot load DirectML.dll".
+if ($Provider -eq "dml")
+{
+    if ($Platform -ne "win-x64") { throw "DirectML is a Windows x64 provider; -Platform $Platform is not supported" }
+    $dmlVersion = "1.15.2"
+    $dmlPackage = "microsoft.ai.directml"
+    $dmlUrl = "https://globalcdn.nuget.org/packages/$dmlPackage.$dmlVersion.nupkg"
+    $dmlWork = Join-Path ([IO.Path]::GetTempPath()) "imageai-directml-$dmlVersion"
+    $dmlNupkg = Join-Path $dmlWork "$dmlPackage.$dmlVersion.nupkg"
+    New-Item -ItemType Directory -Force -Path $dmlWork | Out-Null
+    if (-not (Test-Path -LiteralPath $dmlNupkg))
+    {
+        Write-Host "downloading $dmlUrl"
+        Invoke-WebRequest -Uri $dmlUrl -OutFile $dmlNupkg -TimeoutSec 600
+    }
+    $dmlExtract = Join-Path $dmlWork "extract"
+    if (Test-Path -LiteralPath $dmlExtract) { Remove-Item -Recurse -Force $dmlExtract }
+    $dmlZip = Join-Path $dmlWork "package.zip"
+    Copy-Item -LiteralPath $dmlNupkg -Destination $dmlZip -Force
+    Expand-Archive -LiteralPath $dmlZip -DestinationPath $dmlExtract -Force
+    $dmlDll = Join-Path $dmlExtract "bin\x64-win\DirectML.dll"
+    if (-not (Test-Path -LiteralPath $dmlDll)) { throw "no x64-win DirectML.dll in $dmlPackage.$dmlVersion" }
+    Copy-Item -LiteralPath $dmlDll -Destination $Destination -Force
+}
+
 # Recorded so a stale cache is visible instead of silently mixed with the headers.
 "$package $Version $Platform" | Set-Content -LiteralPath (Join-Path $Destination "VERSION") -Encoding utf8
 
-Write-Host "onnx runtime $Version ($Platform) -> $Destination"
-Get-ChildItem -Path $Destination -Filter "*onnxruntime*" | ForEach-Object { "  $($_.Name)" }
+Write-Host "onnx runtime $Version ($Platform, $Provider) -> $Destination"
+Get-ChildItem -Path $Destination -Filter "*.dll" | ForEach-Object { "  $($_.Name)" }

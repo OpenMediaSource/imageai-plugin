@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(imageai-plugin VERSION 0.1.0 LANGUAGES C CXX)
+project(imageai-plugin VERSION 0.2.0 LANGUAGES C CXX)
 
 # AI image plugin for ImageViewer: inference-based super-resolution, restoration
 # and denoising, loaded out-of-process by ivplugin-host. The contract lives in
@@ -64,6 +64,7 @@ add_library(imageai_core STATIC
     src/model_registry.cpp
     src/perf_registry.cpp
     src/plugin_paths.cpp
+    src/sha256.cpp
 )
 target_include_directories(imageai_core PUBLIC src)
 target_link_libraries(imageai_core PUBLIC ImagePluginSdk)
@@ -100,17 +101,40 @@ if(IMAGEAI_WITH_ORT)
     else()
         set(IMAGEAI_ORT_RUNTIME "${IMAGEAI_ORT_DIR}/libonnxruntime.so")
     endif()
+
+    # Everything the runtime itself loads at session time. DirectML is its own
+    # DLL and onnxruntime_providers_shared ships with the CPU package; a bundle
+    # that carries onnxruntime.dll without them installs fine and then fails at
+    # the first session, which is the worst place to find out.
+    set(IMAGEAI_RUNTIME_FILES "")
     if(EXISTS "${IMAGEAI_ORT_RUNTIME}")
-        add_custom_command(TARGET imageai_plugin POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${IMAGEAI_ORT_RUNTIME}" "$<TARGET_FILE_DIR:imageai_plugin>"
-            COMMENT "Staging the ONNX Runtime next to imageai_plugin"
-            VERBATIM)
-        set(IMAGEAI_RUNTIME_FILE "${IMAGEAI_ORT_RUNTIME}")
+        list(APPEND IMAGEAI_RUNTIME_FILES "${IMAGEAI_ORT_RUNTIME}")
+    endif()
+    foreach(_extra DirectML.dll onnxruntime_providers_shared.dll)
+        if(EXISTS "${IMAGEAI_ORT_DIR}/${_extra}")
+            list(APPEND IMAGEAI_RUNTIME_FILES "${IMAGEAI_ORT_DIR}/${_extra}")
+        endif()
+    endforeach()
+
+    if(IMAGEAI_RUNTIME_FILES)
+        # One helper for every target that has to find the runtime from its own
+        # directory: the plugin, the smoke test and the compare tool.
+        function(imageai_stage_runtime target)
+            foreach(_file IN LISTS IMAGEAI_RUNTIME_FILES)
+                add_custom_command(TARGET ${target} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        "${_file}" "$<TARGET_FILE_DIR:${target}>"
+                    COMMENT "Staging the inference runtime next to ${target}"
+                    VERBATIM)
+            endforeach()
+        endfunction()
     else()
         message(WARNING
             "imageai: ${IMAGEAI_ORT_RUNTIME} is missing; the plugin will have no "
             "runtime beside it at run time")
+    endif()
+    if(IMAGEAI_RUNTIME_FILES)
+        imageai_stage_runtime(imageai_plugin)
     endif()
 endif()
 
@@ -135,13 +159,10 @@ if(IMAGEAI_BUILD_TESTS)
     target_link_libraries(imageai_smoke PRIVATE ImagePluginSdk)
     add_dependencies(imageai_smoke imageai_plugin)
     if(IMAGEAI_WITH_ORT)
-        # The plugin loads the runtime from its own directory; running the smoke
-        # test from the build tree must find the staged copy as well.
-        add_custom_command(TARGET imageai_smoke POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${IMAGEAI_ORT_RUNTIME}" "$<TARGET_FILE_DIR:imageai_smoke>"
-            COMMENT "Staging the ONNX Runtime next to imageai_smoke"
-            VERBATIM)
+        # The plugin loads the runtime from its own directory; running any of these
+        # from the build tree must find the staged copies as well.
+        imageai_stage_runtime(imageai_core_test)
+        imageai_stage_runtime(imageai_smoke)
     endif()
     add_test(NAME imageai_smoke
         COMMAND imageai_smoke "$<TARGET_FILE:imageai_plugin>"
@@ -154,11 +175,7 @@ if(IMAGEAI_BUILD_TESTS)
     if(IMAGEAI_WITH_ORT)
         add_executable(imageai_compare tools/ai_compare.cpp)
         target_link_libraries(imageai_compare PRIVATE imageai_core)
-        add_custom_command(TARGET imageai_compare POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${IMAGEAI_ORT_RUNTIME}" "$<TARGET_FILE_DIR:imageai_compare>"
-            COMMENT "Staging the ONNX Runtime next to imageai_compare"
-            VERBATIM)
+        imageai_stage_runtime(imageai_compare)
     endif()
 endif()
 
@@ -201,12 +218,21 @@ else()
         set(IMAGEAI_PACKAGE_ARCH "linux-x64")
     endif()
 endif()
-set(IMAGEAI_PACKAGE_NAME "imageai-plugin-${IMAGEAI_PACKAGE_ARCH}-${PROJECT_VERSION}")
+# The two runtimes are not interchangeable: the DirectML build is larger and
+# needs a GPU/driver, the CPU build runs anywhere. Same plugin binary, so the
+# bundle name has to say which runtime it carries - otherwise a user installs
+# the "same" package twice and gets two different capabilities.
+set(IMAGEAI_PACKAGE_VARIANT "")
+if(EXISTS "${IMAGEAI_ORT_DIR}/DirectML.dll")
+    set(IMAGEAI_PACKAGE_VARIANT "-dml")
+endif()
+set(IMAGEAI_PACKAGE_NAME
+    "imageai-plugin-${IMAGEAI_PACKAGE_ARCH}-${PROJECT_VERSION}${IMAGEAI_PACKAGE_VARIANT}")
 
 add_custom_target(package_imageai_plugin
     COMMAND ${CMAKE_COMMAND}
         "-DPLUGIN_FILE=$<TARGET_FILE:imageai_plugin>"
-        "-DRUNTIME_FILE=${IMAGEAI_RUNTIME_FILE}"
+        "-DORT_DIR=${IMAGEAI_ORT_DIR}"
         "-DPLATFORM=${IMAGEAI_PACKAGE_PLATFORM}"
         "-DOUTPUT_ROOT=${CMAKE_BINARY_DIR}/dist"
         "-DPACKAGE_NAME=${IMAGEAI_PACKAGE_NAME}"

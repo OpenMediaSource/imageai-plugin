@@ -11,8 +11,9 @@ dist/
 models/
 resource/outImage/
 
-# fetched third-party drops (tools/fetch_onnxruntime.ps1)
+# fetched third-party drops (tools/fetch_onnxruntime.ps1, one tree per provider)
 third_party/onnxruntime/
+third_party/onnxruntime-dml/
 
 # editor / tooling
 .vs/

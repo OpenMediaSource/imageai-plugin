@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -22,6 +23,7 @@
 #include "model_registry.h"
 #include "perf_registry.h"
 #include "plugin_paths.h"
+#include "sha256.h"
 
 namespace {
 
@@ -75,7 +77,7 @@ public:
     uint32_t SupportedBackends() const override { return 1u << IVP_AI_BACKEND_CPU; }
 };
 
-fs::path MakeFixture(bool withWeights)
+fs::path MakeFixture(bool withWeights, const std::string& sha256 = std::string())
 {
     const fs::path dir = fs::temp_directory_path() / "imageai-core-test";
     std::error_code ec;
@@ -94,8 +96,9 @@ fs::path MakeFixture(bool withWeights)
             "overlap = 16\n"
             "vram_mb = 512\n"
             "weights = weights/rr.onnx\n"
-            "license = BSD-3-Clause\n"
-            "sha256 = 0123456789abcdef\n";
+            "license = BSD-3-Clause\n";
+    if (!sha256.empty())
+        conf << "sha256 = " << sha256 << "\n";
     conf.close();
 
     if (withWeights)
@@ -105,6 +108,45 @@ fs::path MakeFixture(bool withWeights)
         weights.write(payload, sizeof(payload));
     }
     return dir;
+}
+
+// A hash implementation that is stable but wrong would pass every "same file,
+// same digest" check, so the published FIPS 180-4 vectors are the only real
+// anchor here. The registry case is the one that matters: a single flipped digit
+// must mark the model unusable rather than let a truncated download advertise
+// itself as installed.
+void TestSha256()
+{
+    CHECK(ImageAI::Sha256Hex("", 0) ==
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(ImageAI::Sha256Hex("abc", 3) ==
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    const std::vector<uint8_t> zeros(4096, 0);
+    const std::string expected = ImageAI::Sha256Hex(zeros.data(), zeros.size());
+
+    ImageAI::ModelRegistry registry;
+    std::string error;
+    CHECK(registry.LoadFromDirectory(MakeFixture(true, expected).u8string(), error));
+    const ImageAI::ModelSpec* model = registry.Find("real-esrgan-x4");
+    CHECK(model != nullptr);
+    if (model != nullptr)
+    {
+        CHECK(model->installed);
+        CHECK(model->reason.empty());
+    }
+
+    std::string wrong = expected;
+    wrong[0] = wrong[0] == '0' ? '1' : '0';
+    ImageAI::ModelRegistry badRegistry;
+    CHECK(badRegistry.LoadFromDirectory(MakeFixture(true, wrong).u8string(), error));
+    const ImageAI::ModelSpec* bad = badRegistry.Find("real-esrgan-x4");
+    CHECK(bad != nullptr);
+    if (bad != nullptr)
+    {
+        CHECK(!bad->installed);
+        CHECK(bad->reason.find("sha256") != std::string::npos);
+    }
 }
 
 void TestRegistryParsing()
@@ -286,6 +328,42 @@ void TestTilePaddingAndCrop()
     // A 1:1 op ignores the scale and keeps the tile size.
     config.scale = 4;
     CHECK(ImageAI::ResolveScale(IVP_OP_AI_DENOISE, config, model, error) == 1);
+
+    // The manifest's size window is applied to the padded footprint, and it is
+    // refused before any buffer is allocated: a weight file exported for larger
+    // patches must not be fed a 2x2 tile and left to misbehave inside the runtime.
+    config.scale = 2;
+    config.overlap = -1;  // no padding: the tile stays 2x2
+    ImageAI::ModelSpec limited = model;
+    limited.minWidth = 8;
+    limited.minHeight = 8;
+    error.clear();
+    CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, config, limited, backend, input, 2, 2,
+        8, output, 16, error) == IVP_STATUS_INVALID_ARGUMENT);
+    CHECK(error.find("minimum") != std::string::npos);
+
+    // The other end of the window, so "max 0 = unlimited" is not the only path
+    // that is ever exercised.
+    ImageAI::ModelSpec capped = model;
+    capped.maxWidth = 1;
+    capped.maxHeight = 1;
+    error.clear();
+    CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, config, capped, backend, input, 2, 2,
+        8, output, 16, error) == IVP_STATUS_INVALID_ARGUMENT);
+    CHECK(error.find("maximum") != std::string::npos);
+
+    // Padding counts towards the window: a 6x6 tile with a 1px pad is 8x8, which
+    // meets a minimum of 8. The clamp keeps a *small* tile unpadded on purpose
+    // (there would be no interior pixels left), so this has to be a tile with room.
+    std::vector<uint8_t> sixInput(6 * 6 * 4, 40);
+    std::vector<uint8_t> sixOutput(12 * 12 * 4, 0);
+    ImageAI::ModelSpec padded = model;
+    padded.minWidth = 8;
+    padded.minHeight = 8;
+    config.overlap = 1;
+    error.clear();
+    CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, config, padded, backend,
+        sixInput.data(), 6, 6, 24, sixOutput.data(), 48, error) == IVP_STATUS_OK);
 }
 
 void TestPerfSnapshot()
@@ -492,6 +570,83 @@ void TestOrtAcceptance()
         full.data(), fullW, fullH, fullW * 4, budgetedOutput.data(),
         fullW * scale * 4, error) == IVP_STATUS_OK);
     CHECK(std::memcmp(whole.data(), budgetedOutput.data(), whole.size()) == 0);
+
+    // 4. `warmup` must not move a single pixel: it only pays the session build on
+    // a pass whose result is discarded. A fresh backend forces a new session,
+    // which is exactly the case the flag exists for.
+    {
+        std::unique_ptr<ImageAI::AiBackend> warmBackend = ImageAI::CreateAiBackend();
+        IvpAiConfig warm = config;
+        warm.warmup = 1;
+        std::vector<uint8_t> warmOutput(tileOutput.size(), 0);
+        error.clear();
+        CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, warm, *model, *warmBackend,
+            source.data(), srcW, srcH, srcW * 4, warmOutput.data(), outW * 4,
+            error) == IVP_STATUS_OK);
+        CHECK(std::memcmp(warmOutput.data(), tileOutput.data(), tileOutput.size()) == 0);
+    }
+
+    // 5. Whatever this runtime does not carry is refused by name. Nothing is
+    // silently downgraded to the CPU: a user who asked for the GPU would read a
+    // slower result as a regression with no explanation.
+    std::printf("ORT acceptance: model %s ok, backends 0x%x\n", model->id.c_str(),
+        backends);
+    if ((backends & (1u << IVP_AI_BACKEND_DML)) != 0)
+    {
+        // This runtime carries DirectML, so the provider path is exercised for
+        // real rather than only being refused.
+        IvpAiConfig dml = config;
+        dml.backend = IVP_AI_BACKEND_DML;
+        dml.warmup = 1;
+        std::vector<uint8_t> dmlOutput(tileOutput.size(), 0);
+        error.clear();
+        CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, dml, *model, *backend,
+            source.data(), srcW, srcH, srcW * 4, dmlOutput.data(), outW * 4,
+            error) == IVP_STATUS_OK);
+        if (!error.empty())
+            std::printf("DirectML error: %s\n", error.c_str());
+        // §8.8: CPU and GPU results are not promised to be bit-identical. A
+        // nearest-neighbour Resize has no arithmetic to differ on, so one level of
+        // rounding slack still proves the provider ran and wrote the whole tile.
+        int worst = 0;
+        for (std::size_t k = 0; k < dmlOutput.size(); ++k)
+        {
+            if (k % 4 == 3)
+                continue;
+            worst = std::max(worst, std::abs(static_cast<int>(dmlOutput[k]) -
+                static_cast<int>(tileOutput[k])));
+        }
+        CHECK(worst <= 1);
+    }
+    else
+    {
+        IvpAiConfig dml = config;
+        dml.backend = IVP_AI_BACKEND_DML;
+        error.clear();
+        CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, dml, *model, *backend,
+            source.data(), srcW, srcH, srcW * 4, tileOutput.data(), outW * 4,
+            error) == IVP_STATUS_UNSUPPORTED);
+        CHECK(error.find("DirectML") != std::string::npos);
+
+        IvpAiConfig fp16 = config;
+        fp16.precision = IVP_AI_PRECISION_FP16;
+        error.clear();
+        CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, fp16, *model, *backend,
+            source.data(), srcW, srcH, srcW * 4, tileOutput.data(), outW * 4,
+            error) == IVP_STATUS_UNSUPPORTED);
+
+        // AUTO means "the fastest provider this build has" (the SDK's wording).
+        // On a runtime without DirectML that is the CPU path, byte for byte.
+        IvpAiConfig automatic = config;
+        automatic.backend = IVP_AI_BACKEND_AUTO;
+        std::vector<uint8_t> autoOutput(tileOutput.size(), 0);
+        error.clear();
+        CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, automatic, *model, *backend,
+            source.data(), srcW, srcH, srcW * 4, autoOutput.data(), outW * 4,
+            error) == IVP_STATUS_OK);
+        CHECK(std::memcmp(autoOutput.data(), tileOutput.data(), tileOutput.size()) == 0);
+    }
+
     std::printf("ORT acceptance: model %s ok\n", model->id.c_str());
 #else
     std::printf("skipping ORT acceptance: built without an inference engine\n");
@@ -671,6 +826,7 @@ int main()
 {
     TestRegistryParsing();
     TestMissingWeights();
+    TestSha256();
     TestManifestSerialization();
     TestConfigValidation();
     TestTilePaddingAndCrop();

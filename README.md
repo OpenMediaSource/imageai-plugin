@@ -46,7 +46,8 @@ tests/ai_core_test.cpp      headless tests: manifest, tiling, perf, sha256, real
 tools/fetch_onnxruntime.ps1 fetch the ONNX Runtime distribution from NuGet (-Provider cpu|dml)
 tools/fetch_models.ps1      download/copy the weights in models.conf and verify their sha256
 tools/make_test_model.py    generate the tiny ONNX fixtures used by the tests
-tools/ai_compare.cpp        real-photo diagnostics: PSNR, tiled-vs-whole, halo scan, all models
+tools/ai_compare.cpp        real-photo diagnostics: PSNR/SSIM, tiled-vs-whole, halo scan, all models
+tools/check_tile_cross.py   run one tile through a separate onnxruntime and diff it against the plugin
 tools/ai_smoke.cpp          end-to-end check of the built library through the plugin ABI
 cmake/package.cmake         release bundle
 cmake/plugins.conf.example  how ImageViewer's manifest refers to this plugin
@@ -138,12 +139,26 @@ what is installed; see `cmake/models.conf.example`. Weights are not in this
 repository and not in the plugin binary: they ship as a separate archive in the
 same release and stay user-replaceable.
 
+Downloaded weights live in the repo-root `model/` directory, a sibling of `src/`
+(`model/models.conf` + the `.onnx` files it names). It is git-ignored, so a
+checkout holds manifests and tools, never tens of megabytes of weights; the
+generated fixtures `ctest` needs stay separate in `tests/models`, which is why
+the two are not the same directory.
+
 Only commercially usable licenses may be bundled: no `CC BY-NC`, no
 research-only weights. Such models can still be dropped in by hand — the
 manifest simply records their license.
 
+Source priority when hunting for a weight is fixed: **ModelScope first, then
+HuggingFace, then GitHub release assets.** ModelScope is reachable from networks
+where `huggingface.co` is not, and both differ from GitHub in what they publish -
+HF repos often carry only `pytorch_model.pt` and no ONNX, while GitHub release
+assets are exactly the binary that was tested but are the most likely to be
+rate-limited or gated. Whatever the source, the manifest records the file's
+`sha256`, so provenance is checked rather than trusted.
+
 `pwsh tools/fetch_models.ps1` reads the `url` and `sha256` of each entry and
-either downloads or copies the weights into `tests/models` (or `-ModelsDir`), so
+either downloads or copies the weights into `model/` (or `-ModelsDir`), so
 a checkout can be brought to a runnable state with one command. Verification also
 happens at load time, which is the one that matters: a weight swapped in by hand
 or truncated mid-download produces plausible-looking pixels, and the hash is the
@@ -167,6 +182,37 @@ pass matches the untiled one byte for byte — that is the number the manifest's
 and every op it declares, as one table: one command to confirm no model leaves a
 seam. Neither is registered in `ctest`: they need a photograph and a judgement
 call, not an assertion.
+
+A super-resolution run also prints quality, because tiling correctness says
+nothing about whether the upscale is any good:
+
+```text
+quality  : vs truth       PSNR     SSIM
+           nearest       30.03   0.8244
+           bicubic       31.71   0.8654
+           real-esrgan-x4plus    28.10   0.7928  (closed loop)
+delta    : -3.60 dB PSNR, -0.0726 SSIM vs bicubic
+```
+
+Both baselines are computed from the same input the model saw, so the three rows
+answer one question. Without `--gt` the loop closes itself - the source is
+box-downscaled by the model's factor and the original becomes the truth - which
+is the only option without a dataset. SSIM is printed next to PSNR because MSE
+rewards blur, and a perceptual weight can legitimately lose on PSNR while looking
+better; the contact sheet is the third opinion.
+
+A fixed-shape export (Real-ESRGAN ships as 1x3x224x224 and nothing else) has no
+whole-image reference, so `ai_compare` says so and reports the tiled result
+instead, and `--scan-halo` explains why it cannot scan rather than inventing a
+number. Every tile is assembled into a `tile + 2*halo` canvas with replicated
+edges, which is what the plugin's own padding does and what keeps such a weight
+usable.
+
+`tools/check_tile_cross.py` is the independent opinion on the plugin itself: it
+runs one tile through a separate onnxruntime install and compares. A normalisation
+or channel-order mistake still produces a picture that looks like a model output;
+cross-checking turns it into a number (`max |delta| 1`, `PSNR 94.34 dB` on the
+Real-ESRGAN tile above).
 
 ## Install into ImageViewer
 

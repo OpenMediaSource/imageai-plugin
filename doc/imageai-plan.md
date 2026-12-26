@@ -243,7 +243,7 @@ P0 剩余（契约与骨架之后的部分）已在同一轮里补齐，明细�
 
 已知遗留（P1 处理）：
 
-1. `IVP_OP_AI_DENOISE` 只有接口与后端路径，尚无随仓库发布的去噪权重；真实去噪质量需装权重后测。
+1. `IVP_OP_AI_DENOISE` 现在有 CC0 基线夹具 `denoise-gauss3`（§12.5），链路与分块算术已覆盖；但它是线性高斯滤波，真实去噪质量仍需装训练过的权重后再测。
 2. 后端只有 ORT CPU EP；DirectML、Core ML、Vulkan 仍为 `IVP_AI_BACKEND_*` 里的占位，`Resolve*` 时会显式回 `UNSUPPORTED`。
 3. 显存预算目前只约束"会话个数"（`max_vram_mb` / 权重文件大小），不约束单块激活峰值；按 `IvpAiModelInfo.vramBytes` 做更细的自适应仍是 P1。
 4. 批量 AI 模式（`batch_ai.cpp`）未做；当前只覆盖单图 `Operation > AI`。
@@ -264,3 +264,37 @@ P0 剩余（契约与骨架之后的部分）已在同一轮里补齐，明细�
 | 宿主 | `ImageViewApp/res/i18n_zh_CN.lang` | 新增精度、显存上限、模型建议值、块耗时等中文条目 |
 
 统计窗口不需要改：`plugin_perf.cpp` 的插件性能面板本就按 op 名遍历快照，插件侧 `perf_registry` 已用 `ai.superres` / `ai.denoise` 命名，AI 行会自然出现；本轮补充的是**宿主侧**耗时，两者互补。
+
+### 12.5 1:1 去噪夹具与真实图基线（第四轮迭代）
+
+`IVP_OP_AI_DENOISE` 之前只有接口与后端路径，没有任何权重能把它跑起来：那条路既没有被测试覆盖，也没有一个质量数字。本轮补的是**可自由分发的 1:1 基线权重 + 真实照片上的对比留档**。
+
+| 侧 | 文件 | 内容 |
+|---|---|---|
+| 生成器 | `tools/make_test_model.py` | 新增第二个夹具 `denoise-gauss3`：`Pad(edge)` + 3×3 高斯 `Conv(group=3)`，核和为 1、1:1 输出、497 B；清单新增 `[denoise-gauss3]`（`ops = denoise`、`scale = 0`、`tile = 256`、`overlap = 8`、`license = CC0-1.0`）；`tile-up2x` 生成逻辑不变 |
+| 测试 | `tests/ai_core_test.cpp` | 新增 `TestOrtDenoise()`：常数块逐字节不变（RGBA↔NCHW、stride 不位移）、棋盘中心被平滑（权重确实在图里）、24×18 分块与整图逐字节一致（tile 8、halo 2、`overlap = -1`） |
+| 工具 | `tools/ai_compare.cpp`（新） | 真实图诊断：读 P6 PPM → 可选确定性加噪（xorshift32 + Box-Muller）→ 走与插件相同的 `ImageAI::RunTile` → 整图一次 + 分块一次逐字节比对 → 打印 PSNR 与耗时，写 `*-input.ppm` / `*-result.ppm` / `*-compare.ppm`（三联图） |
+| 构建 | `CMakeLists.txt` | 新增 `imageai_compare` 目标（仅 `IMAGEAI_WITH_ORT` 下），不注册进 ctest：它要一张照片和一双眼睛，不是断言 |
+
+真实图基线（源图 `ImageViewer/resource/testImage/test_bridge.png`，ffmpeg 缩到 960×540 转 PPM，`--noise 12 --seed 7`）：
+
+| 项 | 数值 |
+|---|---|
+| 模型 | `denoise-gauss3`，tile 256、halo 8、CC0-1.0 |
+| PSNR（加噪 vs 原图） | 26.57 dB |
+| PSNR（去噪后 vs 原图） | 33.61 dB，即 +7.04 dB |
+| 分块（12 块）vs 整图 | 逐字节一致（2 073 600 B） |
+| 耗时 | 整图 37.8 ms；分块 46.7 ms，平均 3.58 ms/块 |
+| 反证（`--halo 0`） | 18 184 B 不一致，首个差异在 1020 字节 —— 该夹具确实吃邻域，一致性检查不是空转 |
+| 超分夹具对照 | `tile-up2x` 2× 到 1920×1080，135 块，与整图逐字节一致，0.36 ms/块 |
+| 沙箱全链路 | `ivplugin-bench --op ai-denoise --tile 96 --halo 8`：6 块与整图逐字节一致，0.29 ms/块；同一命令 `--halo 0` 时 1 242 B 不一致（接缝） |
+
+复现：
+
+    ffmpeg -i test_bridge.png -vf scale=960:-1 -pix_fmt rgb24 bridge.ppm
+    imageai_compare --in bridge.ppm --out compare --op denoise --noise 12 --seed 7
+    ffmpeg -i compare/denoise-compare.ppm compare/denoise-compare.png
+
+留档口径：权重与 PPM/PNG 都是本地生成物（`tests/models` 与构建目录都在 `.gitignore` 里），仓库只存生成器与本节的数字；换夹具或换图按上面的命令重跑即可得到新数字。
+
+`denoise-gauss3` 是**基线**而非产品权重：它证明 1:1 路径、邻域契约与分块算术成立，并给出一个可比较的下限。真实去噪质量仍需装训练过的权重后再测（见 §12.3 遗留 1）。

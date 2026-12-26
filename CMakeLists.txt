@@ -146,6 +146,20 @@ if(IMAGEAI_BUILD_TESTS)
     add_test(NAME imageai_smoke
         COMMAND imageai_smoke "$<TARGET_FILE:imageai_plugin>"
             --models "${CMAKE_CURRENT_SOURCE_DIR}/tests/models")
+
+    # Real-image diagnostic: reads a PPM, optionally adds deterministic noise and
+    # reports the PSNR of the shipped weights together with a tiled/whole
+    # comparison. Not a test - it needs a photograph and a human to look at the
+    # panels - so it is never registered with ctest.
+    if(IMAGEAI_WITH_ORT)
+        add_executable(imageai_compare tools/ai_compare.cpp)
+        target_link_libraries(imageai_compare PRIVATE imageai_core)
+        add_custom_command(TARGET imageai_compare POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${IMAGEAI_ORT_RUNTIME}" "$<TARGET_FILE_DIR:imageai_compare>"
+            COMMENT "Staging the ONNX Runtime next to imageai_compare"
+            VERBATIM)
+    endif()
 endif()
 
 # --- Release bundle ---------------------------------------------------------

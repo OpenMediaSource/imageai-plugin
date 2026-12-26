@@ -498,6 +498,173 @@ void TestOrtAcceptance()
 #endif
 }
 
+// The other half of the AI contract: a 1:1 model with no scale factor that reads
+// a neighbourhood instead of copying a pixel. `denoise-gauss3` is a normalized
+// 3x3 Gaussian, so the three checks below stack up: a flat tile proves the
+// channel and stride handling does not shift or rescale, a checkerboard proves
+// the weights are really in the graph, and the tiled pass proves the host's halo
+// contract (interior tiles cut from real pixels, overlap sent as -1) leaves no
+// seam.
+void TestOrtDenoise()
+{
+#ifdef IMAGEAI_WITH_ORT
+    std::string error;
+    ImageAI::ModelRegistry registry;
+    const std::string dir = ImageAI::ModelsDirectory();
+    if (!registry.LoadFromDirectory(dir, error))
+    {
+        std::printf("skipping ORT denoise: %s (%s)\n", error.c_str(), dir.c_str());
+        return;
+    }
+    const ImageAI::ModelSpec* model = registry.FindForOp(IVP_OP_AI_DENOISE);
+    if (model == nullptr || !model->installed)
+    {
+        std::printf("skipping ORT denoise: no denoise model in %s\n", dir.c_str());
+        return;
+    }
+
+    std::unique_ptr<ImageAI::AiBackend> backend = ImageAI::CreateAiBackend();
+    const uint32_t backends = backend->SupportedBackends();
+    if ((backends & (1u << IVP_AI_BACKEND_CPU)) == 0)
+    {
+        std::printf("skipping ORT denoise: cpu backend unavailable\n");
+        return;
+    }
+
+    IvpAiConfig config{};
+    config.struct_size = sizeof(IvpAiConfig);
+    config.enabled = 1;
+    config.backend = IVP_AI_BACKEND_CPU;
+    // -1: real halo pixels come from the caller, the plugin must not pad again.
+    config.overlap = -1;
+
+    // 1. A flat tile survives a normalized filter byte for byte.
+    const int flat = 8;
+    std::vector<uint8_t> flatTile(static_cast<std::size_t>(flat) * flat * 4);
+    for (int y = 0; y < flat; ++y)
+    {
+        for (int x = 0; x < flat; ++x)
+        {
+            uint8_t* pixel = flatTile.data() +
+                (static_cast<std::size_t>(y) * flat + x) * 4;
+            pixel[0] = 77;
+            pixel[1] = 128;
+            pixel[2] = 201;
+            pixel[3] = 255;
+        }
+    }
+    std::vector<uint8_t> flatOut(flatTile.size(), 0);
+    error.clear();
+    CHECK(ImageAI::RunTile(IVP_OP_AI_DENOISE, config, *model, *backend,
+        flatTile.data(), flat, flat, flat * 4, flatOut.data(), flat * 4,
+        error) == IVP_STATUS_OK);
+    if (!error.empty())
+        std::printf("ORT denoise error: %s\n", error.c_str());
+    for (std::size_t k = 0; k < flatTile.size(); k += 4)
+    {
+        CHECK(std::memcmp(flatTile.data() + k, flatOut.data() + k, 3) == 0);
+        CHECK(flatOut[k + 3] == 255);
+    }
+
+    // 2. A checkerboard must come back smoothed: the centre of a 4:5 black/white
+    // neighbourhood is neither 0 nor 255 if the kernel is in the graph.
+    std::vector<uint8_t> checker(flatTile.size(), 0);
+    for (int y = 0; y < flat; ++y)
+    {
+        for (int x = 0; x < flat; ++x)
+        {
+            const uint8_t value = ((x + y) % 2 == 0) ? 0 : 255;
+            uint8_t* pixel = checker.data() +
+                (static_cast<std::size_t>(y) * flat + x) * 4;
+            pixel[0] = value;
+            pixel[1] = value;
+            pixel[2] = value;
+            pixel[3] = 255;
+        }
+    }
+    std::vector<uint8_t> checkerOut(checker.size(), 0);
+    error.clear();
+    CHECK(ImageAI::RunTile(IVP_OP_AI_DENOISE, config, *model, *backend,
+        checker.data(), flat, flat, flat * 4, checkerOut.data(), flat * 4,
+        error) == IVP_STATUS_OK);
+    const std::size_t centre =
+        (static_cast<std::size_t>(flat / 2) * flat + flat / 2) * 4;
+    CHECK(checkerOut[centre] > 0 && checkerOut[centre] < 255);
+
+    // 3. Same seam contract as the upscaler, but with scale 1: 24x18 image,
+    // 8x8 interior tiles, 2px real halo, only the interior copied back.
+    const int fullW = 24;
+    const int fullH = 18;
+    std::vector<uint8_t> full(static_cast<std::size_t>(fullW) * fullH * 4);
+    for (int y = 0; y < fullH; ++y)
+    {
+        for (int x = 0; x < fullW; ++x)
+        {
+            uint8_t* pixel = full.data() +
+                (static_cast<std::size_t>(y) * fullW + x) * 4;
+            pixel[0] = static_cast<uint8_t>((x * 37) & 0xFF);
+            pixel[1] = static_cast<uint8_t>((y * 53) & 0xFF);
+            pixel[2] = static_cast<uint8_t>(((x ^ y) * 11) & 0xFF);
+            pixel[3] = 255;
+        }
+    }
+
+    std::vector<uint8_t> whole(full.size(), 0);
+    error.clear();
+    CHECK(ImageAI::RunTile(IVP_OP_AI_DENOISE, config, *model, *backend,
+        full.data(), fullW, fullH, fullW * 4, whole.data(), fullW * 4,
+        error) == IVP_STATUS_OK);
+
+    std::vector<uint8_t> tiled(whole.size(), 0);
+    const int tile = 8;
+    const int halo = 2;
+    for (int ty = 0; ty < fullH; ty += tile)
+    {
+        for (int tx = 0; tx < fullW; tx += tile)
+        {
+            const int innerW = std::min(tile, fullW - tx);
+            const int innerH = std::min(tile, fullH - ty);
+            const int hx0 = std::max(0, tx - halo);
+            const int hy0 = std::max(0, ty - halo);
+            const int hx1 = std::min(fullW, tx + innerW + halo);
+            const int hy1 = std::min(fullH, ty + innerH + halo);
+            const int bufW = hx1 - hx0;
+            const int bufH = hy1 - hy0;
+
+            std::vector<uint8_t> tileIn(static_cast<std::size_t>(bufW) * bufH * 4);
+            for (int row = 0; row < bufH; ++row)
+            {
+                std::memcpy(tileIn.data() + static_cast<std::size_t>(row) * bufW * 4,
+                    full.data() + static_cast<std::size_t>(hy0 + row) * fullW * 4 +
+                        static_cast<std::size_t>(hx0) * 4,
+                    static_cast<std::size_t>(bufW) * 4);
+            }
+            std::vector<uint8_t> tileOut(tileIn.size(), 0);
+            error.clear();
+            CHECK(ImageAI::RunTile(IVP_OP_AI_DENOISE, config, *model, *backend,
+                tileIn.data(), bufW, bufH, bufW * 4, tileOut.data(), bufW * 4,
+                error) == IVP_STATUS_OK);
+
+            for (int row = 0; row < innerH; ++row)
+            {
+                std::memcpy(
+                    tiled.data() +
+                        static_cast<std::size_t>(ty + row) * fullW * 4 +
+                        static_cast<std::size_t>(tx) * 4,
+                    tileOut.data() +
+                        static_cast<std::size_t>(ty - hy0 + row) * bufW * 4 +
+                        static_cast<std::size_t>(tx - hx0) * 4,
+                    static_cast<std::size_t>(innerW) * 4);
+            }
+        }
+    }
+    CHECK(std::memcmp(whole.data(), tiled.data(), whole.size()) == 0);
+    std::printf("ORT denoise: model %s ok\n", model->id.c_str());
+#else
+    std::printf("skipping ORT denoise: built without an inference engine\n");
+#endif
+}
+
 } // namespace
 
 int main()
@@ -509,6 +676,7 @@ int main()
     TestTilePaddingAndCrop();
     TestPerfSnapshot();
     TestOrtAcceptance();
+    TestOrtDenoise();
 
     if (g_failures != 0)
     {

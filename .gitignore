@@ -9,8 +9,13 @@ dist/
 
 # local test material
 models/
-# downloaded weights: repo-root model/, sibling of src/ (tools/fetch_models.ps1)
-/model/
+# downloaded weights: repo-root model/, sibling of src/. The reference weight is
+# vendored so a checkout runs without a manual download; anything else dropped in
+# there stays local.
+/model/*
+!/model/models.conf
+!/model/realesrgan-x4.onnx
+!/model/LICENSE-real-esrgan.txt
 resource/outImage/
 
 # fetched third-party drops (tools/fetch_onnxruntime.ps1, one tree per provider)

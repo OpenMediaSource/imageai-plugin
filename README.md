@@ -135,19 +135,26 @@ Decisions that shape the rest of the code:
 ## Models
 
 `<plugin dir>/models/models.conf` (or `$IMAGEAI_MODELS_DIR/models.conf`) lists
-what is installed; see `cmake/models.conf.example`. Weights are not in this
-repository and not in the plugin binary: they ship as a separate archive in the
-same release and stay user-replaceable.
+what is installed; see `cmake/models.conf.example`. The plugin binary carries no
+weights: they are files, they stay user-replaceable, and a model you delete from
+the manifest stops being offered.
 
 Downloaded weights live in the repo-root `model/` directory, a sibling of `src/`
-(`model/models.conf` + the `.onnx` files it names). It is git-ignored, so a
-checkout holds manifests and tools, never tens of megabytes of weights; the
-generated fixtures `ctest` needs stay separate in `tests/models`, which is why
-the two are not the same directory.
+(`model/models.conf` + the `.onnx` files it names). The generated fixtures
+`ctest` needs stay separate in `tests/models`: one is an external asset tens of
+megabytes large and dropped in by hand, the other is rebuilt in milliseconds, and
+mixing them makes the downloader's destination and the test search path collide.
+
+`model/` is git-ignored by allowlist - `/model/*` plus exceptions for
+`models.conf`, `realesrgan-x4.onnx` and `LICENSE-real-esrgan.txt`. The reference
+weight is vendored so a fresh checkout can run super-resolution without a manual
+download, while any weight you add yourself stays local by default.
 
 Only commercially usable licenses may be bundled: no `CC BY-NC`, no
 research-only weights. Such models can still be dropped in by hand — the
-manifest simply records their license.
+manifest simply records their license. Redistributing one obliges us to ship its
+license text, which is why `model/LICENSE-real-esrgan.txt` sits beside the
+vendored weight rather than being left to the reader to find.
 
 Source priority when hunting for a weight is fixed: **ModelScope first, then
 HuggingFace, then GitHub release assets.** ModelScope is reachable from networks

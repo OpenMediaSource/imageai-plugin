@@ -417,9 +417,11 @@ Real-ESRGAN 的 ONNX 是 **固定 1x3x224x224 输入**。原实现按「切出�
 
 结论不是「权重坏了」，而是**指标与模型的训练目标不同**：Real-ESRGAN 针对真实退化优化感知质量，在 box 降采样的 bicubic 式任务上 PSNR/SSIM 落后于 bicubic 是公开基准里的常态（同条件下 EDSR/RCAN 领先它 2–3 dB 也是常态）。三联图（`superres-compare.png`）里第三格更平、对比更低，与此一致。因此本节只把尺子与数字立起来，**不能用它给产品权重下结论**；判定感知质量需要 LPIPS 一类感知指标或人工 A/B，那是 P2 的事。
 
-清单参数（本地 `model/models.conf`，权重与清单都在 `.gitignore` 内，不入库）：
+清单参数（`model/models.conf`，与该权重一起入库）：
 
-下载来的真实权重统一放在仓库根的 `model/`（与 `src/` 平级，`/model/` 已加入 `.gitignore`），把一个目录当「权重仓库」用；`tests/models` 保留给 `ctest` 用的小夹具（`make_test_model.py` 生成，体积以字节计）。两者分开的理由是生命周期不同：夹具可以随时重新生成、必须永远小，权重是外部资产、几十兆且由人手工拷入；混在一个目录里会让 `fetch_models.ps1` 的默认目标和 `ctest` 的搜索路径互相污染。
+下载来的真实权重统一放在仓库根的 `model/`（与 `src/` 平级），把一个目录当「权重仓库」用；`tests/models` 保留给 `ctest` 用的小夹具（`make_test_model.py` 生成，体积以字节计）。两者分开的理由是生命周期不同：夹具可以随时重新生成、必须永远小，权重是外部资产、几十兆且由人手工拷入；混在一个目录里会让 `fetch_models.ps1` 的默认目标和 `ctest` 的搜索路径互相污染。
+
+`model/` 用**白名单式忽略**：`.gitignore` 里是 `/model/*` 加三条 `!` 例外（`models.conf`、`realesrgan-x4.onnx`、`LICENSE-real-esrgan.txt`）。这样基准权重随检出就能跑（67 MB，仓库仍远小于托管上限，代价是 git 历史里永久多一份二进制），而其他人另放的权重默认还是本地物，不会被误提交。权重是 BSD-3-Clause，**再分发必须带版权声明与许可原文**，所以 `model/LICENSE-real-esrgan.txt` 不只是一个附带文件，缺了它这次入库在许可上就不成立。
 
     [real-esrgan-x4plus]
     scale = 4          tile = 200        overlap = 12

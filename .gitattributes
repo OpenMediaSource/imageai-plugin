@@ -1,0 +1,5 @@
+# Weight files are opaque binaries: git would otherwise treat .onnx as text,
+# count 225 000 changed lines, and try to delta-compress it on every commit.
+*.onnx binary
+*.pth binary
+*.bin binary

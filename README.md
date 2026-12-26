@@ -214,6 +214,13 @@ is the only option without a dataset. SSIM is printed next to PSNR because MSE
 rewards blur, and a perceptual weight can legitimately lose on PSNR while looking
 better; the contact sheet is the third opinion.
 
+A factor does not always divide the source: 240x135 shrunk by 4 is 60x33 and comes
+back as 240x132, three rows short of the truth. Rather than refuse to measure, the
+run takes the overlapping top-left region for all three rows and prints which one
+it used - `compare : 240x132 of 240x135, factor 4 does not divide the source`. The
+number is real, its coverage is stated, and no one has to reconstruct which pixels
+it came from.
+
 A fixed-shape export (Real-ESRGAN ships as 1x3x224x224 and nothing else) has no
 whole-image reference, so `ai_compare` says so and reports the tiled result
 instead, and `--scan-halo` explains why it cannot scan rather than inventing a

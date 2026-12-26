@@ -360,6 +360,25 @@ double Ssim(const Image& reference, const Image& candidate)
     return windows > 0 ? total / windows : 0.0;
 }
 
+// Top-left region copy. A factor that does not divide the source leaves a few
+// rows or columns the closed loop cannot reproduce (240x135 shrunk by 4 is
+// 60x33, which comes back as 240x132), and refusing to measure at all throws
+// away a usable number over a rounding artefact. Comparing the overlap is honest
+// as long as the crop is printed with it.
+Image CropTopLeft(const Image& source, int width, int height)
+{
+    Image cropped;
+    cropped.width = std::min(width, source.width);
+    cropped.height = std::min(height, source.height);
+    cropped.rgba.resize(static_cast<std::size_t>(cropped.width) * cropped.height * 4);
+    for (int y = 0; y < cropped.height; ++y)
+    {
+        std::memcpy(cropped.row(y), source.row(y),
+            static_cast<std::size_t>(cropped.width) * 4);
+    }
+    return cropped;
+}
+
 // The closed loop a super-resolution number needs: a model cannot be compared
 // with the photograph it was given, because the photograph *is* the answer. So
 // the source is shrunk by the model's own factor and the original becomes the
@@ -1028,29 +1047,40 @@ int main(int argc, char** argv)
     // The number that decides whether a weight ships. Nearest and bicubic are
     // computed from the same input the model saw, so all three columns answer the
     // same question: given this, which is closest to the truth?
-    if (truth != nullptr && truth->width == result.width && truth->height == result.height)
+    if (truth != nullptr)
     {
+        // A factor that does not divide the source cannot come back to the exact
+        // size; measure the part that does exist and say which part.
+        const int qualityWidth = std::min(truth->width, result.width);
+        const int qualityHeight = std::min(truth->height, result.height);
+        const bool cropped = qualityWidth != truth->width || qualityHeight != truth->height;
+        const Image truthRegion = CropTopLeft(*truth, qualityWidth, qualityHeight);
+
         Image nearestBaseline;
         Image bicubicBaseline;
         UpscaleNearest(input, scale, nearestBaseline);
         BicubicUpscale(input, scale, bicubicBaseline);
+        nearestBaseline = CropTopLeft(nearestBaseline, qualityWidth, qualityHeight);
+        bicubicBaseline = CropTopLeft(bicubicBaseline, qualityWidth, qualityHeight);
+        const Image resultRegion = CropTopLeft(result, qualityWidth, qualityHeight);
+
+        if (cropped)
+            std::printf("compare  : %dx%d of %dx%d, factor %d does not divide the "
+                "source (bottom %d and right %d pixel(s) excluded)\n",
+                qualityWidth, qualityHeight, truth->width, truth->height, scale,
+                truth->height - qualityHeight, truth->width - qualityWidth);
+
         std::printf("quality  : %-10s %8s %8s\n", "vs truth", "PSNR", "SSIM");
         std::printf("           %-10s %8.2f %8.4f\n", "nearest",
-            Psnr(*truth, nearestBaseline), Ssim(*truth, nearestBaseline));
+            Psnr(truthRegion, nearestBaseline), Ssim(truthRegion, nearestBaseline));
         std::printf("           %-10s %8.2f %8.4f\n", "bicubic",
-            Psnr(*truth, bicubicBaseline), Ssim(*truth, bicubicBaseline));
+            Psnr(truthRegion, bicubicBaseline), Ssim(truthRegion, bicubicBaseline));
         std::printf("           %-10s %8.2f %8.4f  (%s)\n", model->id.c_str(),
-            Psnr(*truth, result), Ssim(*truth, result),
+            Psnr(truthRegion, resultRegion), Ssim(truthRegion, resultRegion),
             closedLoop ? "closed loop" : "gt supplied");
-        const double gain = Psnr(*truth, result) - Psnr(*truth, bicubicBaseline);
+        const double gain = Psnr(truthRegion, resultRegion) - Psnr(truthRegion, bicubicBaseline);
         std::printf("delta    : %+.2f dB PSNR, %+.4f SSIM vs bicubic\n", gain,
-            Ssim(*truth, result) - Ssim(*truth, bicubicBaseline));
-    }
-    else if (truth != nullptr)
-    {
-        std::fprintf(stderr,
-            "ai_compare: --gt is %dx%d but the result is %dx%d, quality not reported\n",
-            truth->width, truth->height, result.width, result.height);
+            Ssim(truthRegion, resultRegion) - Ssim(truthRegion, bicubicBaseline));
     }
 
     std::error_code code;
@@ -1061,16 +1091,19 @@ int main(int argc, char** argv)
     // in a closed-loop run (it is the truth); otherwise it is the caller's input
     // resolution and gets enlarged the cheapest way, since the panel is there to
     // show detail the model added, not to argue about interpolation.
+    // "Already is" includes the rounding case: a source of 240x135 closed-looped
+    // by 4 comes back as 240x132, and the panel is cropped to that rather than
+    // enlarged to 960x540, which would also break the three-panel layout.
     Image sheetClean;
-    if (clean.width == result.width && clean.height == result.height)
-        sheetClean = clean;
+    if (clean.width >= result.width && clean.height >= result.height)
+        sheetClean = CropTopLeft(clean, result.width, result.height);
     else if (scale > 1)
         UpscaleNearest(clean, scale, sheetClean);
     else
         sheetClean = clean;
     Image sheetInput;
-    if (input.width == result.width && input.height == result.height)
-        sheetInput = input;
+    if (input.width >= result.width && input.height >= result.height)
+        sheetInput = CropTopLeft(input, result.width, result.height);
     else
         UpscaleNearest(input, scale, sheetInput);
 

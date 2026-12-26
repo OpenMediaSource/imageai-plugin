@@ -23,10 +23,16 @@ model that crashes the sandbox cannot take the viewer down with it.
 | Warmup | `IvpAiConfig.warmup` runs one extra inference on a freshly created session (cost, not pixels) |
 | Matting / inpaint / segment / caption | reserved, not advertised |
 
-A build without the runtime (`third_party/onnxruntime` missing) links
-`backend_null.cpp` instead and stays deliberately inert: it advertises zero
-supported backends, so `IVP_OP_QUERY_MODELS` reports every model as unavailable
-with a reason and the host never offers an AI action that cannot run.
+ONNX Runtime itself is vendored - `third_party/onnxruntime` (cpu) and
+`third_party/onnxruntime-dml` (DirectML), ~44 MB of DLLs, import libraries and
+headers, so a clone builds without touching the network. Every binary is declared
+`binary` in `.gitattributes`; `tools/fetch_onnxruntime.ps1` regenerates either
+tree when upgrading. A build pointed at a missing runtime (a stale
+`-DIMAGEAI_ORT_DIR`, or a tree deleted before configuring) links
+`backend_null.cpp` instead and
+stays deliberately inert: it advertises zero supported backends, so
+`IVP_OP_QUERY_MODELS` reports every model as unavailable with a reason and the
+host never offers an AI action that cannot run.
 
 ## Layout
 
@@ -43,7 +49,7 @@ src/
   perf_registry.h/.cpp      IVP_OP_QUERY_PERF aggregates
   plugin_paths.h/.cpp       where models.conf and the runtime library live
 tests/ai_core_test.cpp      headless tests: manifest, tiling, perf, sha256, real inference
-tools/fetch_onnxruntime.ps1 fetch the ONNX Runtime distribution from NuGet (-Provider cpu|dml)
+tools/fetch_onnxruntime.ps1 regenerate third_party/onnxruntime{,-dml} from NuGet (-Provider cpu|dml)
 tools/fetch_models.ps1      download/copy the weights in models.conf and verify their sha256
 tools/make_test_model.py    generate the tiny ONNX fixtures used by the tests
 tools/ai_compare.cpp        real-photo diagnostics: PSNR/SSIM, tiled-vs-whole, halo scan, all models

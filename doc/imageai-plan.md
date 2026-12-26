@@ -206,7 +206,7 @@ P0 剩余（契约与骨架之后的部分）已在同一轮里补齐，明细�
 
 | 文件 | 内容 |
 |---|---|
-| `tools/fetch_onnxruntime.ps1` | 从 NuGet CDN 取 `microsoft.ml.onnxruntime`（默认 1.20.1），解包 `runtimes/<platform>/native/*` 与 `build/native/include/*.h` 到 `third_party/onnxruntime`（git-ignored）。不走 GitHub release 资产：`release-assets.githubusercontent.com` 在部分网络下被拒，NuGet 无 token、URL 稳定，CI 与全新 clone 都能用 |
+| `tools/fetch_onnxruntime.ps1` | 从 NuGet CDN 取 `microsoft.ml.onnxruntime`（默认 1.20.1），解包 `runtimes/<platform>/native/*` 与 `build/native/include/*.h` 到 `third_party/onnxruntime`（起初 git-ignored，第六轮起入库，见 13.4.1）。不走 GitHub release 资产：`release-assets.githubusercontent.com` 在部分网络下被拒，NuGet 无 token、URL 稳定，CI 与全新 clone 都能用 |
 | `src/backend_ort.cpp` | `AiBackend` 的 ORT 实现：`ORT_API_MANUAL_INIT` 动态加载（`$IMAGEAI_ORT_LIBRARY` → 模块目录 → 系统搜索），`call_once` 缓存失败原因；`Ort::Env` + 每权重文件一个 `Session` 的 2 槽 LRU；`RGBA8 → float NCHW RGB`（丢 alpha，推理后按最近邻回贴）；非 CPU 后端与 FP16 显式回 `IVP_STATUS_UNSUPPORTED`，不静默降级；输出形状不符按模型实际尺寸报错，不裁剪不拉伸 |
 | `src/ai_backend.h` / `src/ai_ops.cpp` | `TileRequest.weights`（会话缓存键用真实路径，不用 modelId）；`ResolveOverlap` 语义收紧：`<0` = 调用方已提供真实 halo、不再 padding，`0` = 用模型建议值，`>0` = 该值（仍夹到 `min(w,h)/2` 以内） |
 | `src/backend_null.cpp` | 整体 `#ifndef IMAGEAI_WITH_ORT`，保证 `CreateAiBackend()` 在两种构建里都只有一处定义 |
@@ -339,9 +339,18 @@ FP16：只有实际后端为 DML 时才允许 `precision = FP16`，否则 `IVP_S
 | `cmake/package.cmake` | 按 `ORT_DIR` 收集运行时 DLL（含 `libonnxruntime.so` / `.dylib`），逐个复制进 dist 并写入 `SHA256SUMS.txt`；`-DRUNTIME_FILE=` 保留兼容 |
 | `tools/fetch_onnxruntime.ps1` | 新增 `-Provider cpu\|dml`；DML 时包名切 `microsoft.ml.onnxruntime.directml`、目录切 `third_party/onnxruntime-dml`，并额外取 `Microsoft.AI.DirectML 1.15.2` 的 `DirectML.dll`（该 nupkg 不含它，缺它 session 建不起来） |
 | `tools/ai_compare.cpp` | 分块/整图循环抽成 `RunWhole` / `RunTiled`；新增 `--scan-halo`（halo 从 0 递增，报首个逐字节一致值）、`--all-models`（清单内每个模型 × 每个声明的 op 出一张汇总表）、`--backend cpu\|dml\|auto`、`--op` 增加 `restore` |
-| `.gitignore` | 运行库按 provider 各一个目录：`third_party/onnxruntime/` 与 `third_party/onnxruntime-dml/` |
+| `.gitignore` | 运行库按 provider 各一个目录：`third_party/onnxruntime/` 与 `third_party/onnxruntime-dml/`（后改为入库，见 13.4.1） |
 
 `--scan-halo` 回答的是「这个权重到底要吃多宽的邻居」：halo 猜大了等于白算像素，猜小了就是接缝。`--all-models` 则是把「每模型无接缝」这一条一次性验完，输出 `exact` / `differs` 与整图、单块的耗时。
+
+#### 13.4.1 运行库改为入库
+
+`third_party/onnxruntime`（cpu）与 `third_party/onnxruntime-dml`（DirectML）原本只在 `.gitignore` 里各占一行，靠 `fetch_onnxruntime.ps1` 现取。后来决定**两棵树一起入库**（合计 43.8 MB），理由与代价：
+
+- 收益：`git clone` 后直接可配置可构建，不依赖 NuGet 可达性；README 里「没有运行库就退化成空后端」从常态路径变成异常路径。
+- 代价：git 历史永久多 43.8 MB 二进制，且 `onnxruntime.dll` 这类文件每次升级都是整份新增（二进制无法 delta）。仍在托管上限内（单文件 18.5 MB，远低于 100 MB），但如果以后要并行多个版本，应改为 Release 资产或 LFS。
+- 必须配套的两件事：`.gitattributes` 给 `*.dll/*.lib/*.so/*.dylib` 标 `binary`（否则 `onnxruntime.dll` 会被当文本统计行数）；**许可证随二进制同行**——`onnxruntime/**/LICENSE`（MIT）本来就在包里，DirectML 的 `LICENSE.txt` 与 `ThirdPartyNotices.txt` 原先只留在临时解包目录，现由脚本复制为 `LICENSE-directml.txt`、`ThirdPartyNotices-directml.txt` 放进 `third_party/onnxruntime-dml/`，再分发才成立。
+- `fetch_onnxruntime.ps1` 的角色随之改变：不再是「首次获取」，而是「升级或重建某一棵树」，脚本头注释同步改写。
 
 ### 13.5 验证记录
 

@@ -1,9 +1,11 @@
 # Fetches the ONNX Runtime distribution this plugin links against.
 #
-# The runtime is not vendored: it is a 100+ MB dependency of a build, not of the
-# repository, and the release package is what carries it to users (see
-# cmake/package.cmake). NuGet is used because it serves a stable URL per version
-# without a token, which CI and a fresh clone both need.
+# The runtime is vendored under third_party/ (cpu and dml trees, ~44 MB, marked
+# binary in .gitattributes) so a clone builds without network access. This script
+# is how those trees were produced and how to refresh or upgrade one; the release
+# package carries the same DLLs to users (see cmake/package.cmake). NuGet is used
+# because it serves a stable URL per version without a token, which CI and a fresh
+# clone both need.
 #
 #   pwsh tools/fetch_onnxruntime.ps1                       # win-x64 cpu, 1.20.1
 #   pwsh tools/fetch_onnxruntime.ps1 -Platform linux-x64 -Version 1.20.1
@@ -94,6 +96,16 @@ if ($Provider -eq "dml")
     $dmlDll = Join-Path $dmlExtract "bin\x64-win\DirectML.dll"
     if (-not (Test-Path -LiteralPath $dmlDll)) { throw "no x64-win DirectML.dll in $dmlPackage.$dmlVersion" }
     Copy-Item -LiteralPath $dmlDll -Destination $Destination -Force
+    # The tree is vendored, so the DirectML terms travel with it rather than
+    # staying inside a temp extraction nobody sees.
+    foreach ($doc in @{ "LICENSE.txt" = "LICENSE-directml.txt"; "ThirdPartyNotices.txt" = "ThirdPartyNotices-directml.txt" }.GetEnumerator())
+    {
+        $source = Join-Path $dmlExtract $doc.Key
+        if (Test-Path -LiteralPath $source)
+        {
+            Copy-Item -LiteralPath $source -Destination (Join-Path $Destination $doc.Value) -Force
+        }
+    }
 }
 
 # Recorded so a stale cache is visible instead of silently mixed with the headers.

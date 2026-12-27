@@ -492,3 +492,51 @@ DirectML 在这张图上**会话创建失败**：本仓 `third_party/onnxruntime
 | `ctest` | 2/2 | 2/2 |
 
 口径说明写进输出而不是文档里：读到 `compare :` 的人立刻知道这一行数字只覆盖哪块像素，不必回查是哪张图、哪个倍率。
+
+## 16. 后端可达性与 AUTO 回落（B）
+
+P1-1 把 DirectML 接了进来，但「装了 DirectML」和「这个图能跑」被当成了同一件事，于是留下三处会误导人的地方：清单声明 `backends = dml,cpu` 就等于对宿主承诺 GPU 路径；DirectML 建会话失败时只报一句 `failed to load model`，读的人会去查权重；`AUTO` 只在选择阶段比优先级，会话建不起来就直接失败，明明 CPU 能跑。
+
+### 16.1 清单 `backends` 改为实测口径
+
+`backends` 的原意是「这份权重被导出/验证过哪些 provider」，但它被当成能力声明交给了宿主。现在 `ModelRegistry::Serialize` 求交：
+
+| 情况 | 上报的 `backend_mask` | `reason` |
+|---|---|---|
+| 声明 ⊆ 本构建支持 | 声明值 | 不追加 |
+| 声明 ⊄ 支持，交集非空 | **交集** | `manifest declares cpu,dml; this build runs cpu` |
+| 交集为空 | 声明值（保持自描述） | 由「无可用后端」那条接管 |
+
+`IVP_AI_MODEL_FLAG_GPU_PREFERRED` 同时改读交集——宿主不该因为一份在别的机器上写的清单就去建 GPU 路径。真实权重清单（`model/models.conf`）的 `backends` 直接改成 `cpu`：DirectML 1.15.2 在 vendored 1.20.1 上建不了这个图（§14.4），声明 `dml` 等于卖一条打不开的路。修剪逻辑保留，因为第三方清单仍会这么写。
+
+### 16.2 DirectML 失败要能区分
+
+`Acquire()` 的 `Ort::Exception` 分支按 backend 拆开。DirectML 侧报成
+
+```
+DirectML rejected model '<id>': the provider reported no reason (the provider is installed;
+this graph is beyond what the runtime's DirectML build can partition)
+```
+
+这里有个坑：1.20.1 的 DirectML 对不可分区的图抛的是 `"Exception during initialization: "`——冒号后什么都没有。原样拼出来像「掉了细节」，所以加了 `Detail()` 把「只剩通用前缀」收敛成显式的一句 `the provider reported no reason`，并在同一句里说明 provider 是装着的、是图超出该运行时能切分的范围。CPU 侧措辞不变。
+
+### 16.3 AUTO 明确回落 CPU
+
+`Run()` 里 `Acquire` 失败后，仅当「生效后端是 DML」且「请求是 AUTO」才回落，两条例外：
+
+- **显式 `dml` 不回落**：用户点名要 GPU，给 CPU 结果是静默降级，比报错更坏。
+- **FP16 不回落**：CPU provider 只有 fp32，悄悄换精度比失败更坏；返回 `UNSUPPORTED` 并附 `fp16 needs DirectML and cannot fall back to the cpu provider`。
+
+回落成功时 `Run` 返回 OK，但把原因留在 `error` 里（`ran on cpu: DirectML rejected model '...': ...`），两条都失败则把两个原因拼接后返回。`InvokeAi()` 在成功路径上也把非空 `error` 写进 `lastError`，所以「这次跑在 CPU 上、因为 DirectML 打不开这个图」在 `PluginLastError` 里读得到，不必靠耗时猜。`ai_compare` 同步打印一行 `note     : <原因>`（只打首次），并新增 `--fp16` 以便从命令行触发这条分支。
+
+### 16.4 验证
+
+| 用例 | 期望 | 实测 |
+|---|---|---|
+| DML 构建 + `--backend auto`（Real-ESRGAN） | 出数、退 0、打印回落说明 | `note : ran on cpu: DirectML rejected ... partition)`、12382 ms/tile、−2.20 dB/−0.0593、`exit=0` |
+| DML 构建 + `--backend dml` | 报可区分原因、不回落 | 同一句 `DirectML rejected model ...`、`exit=4` |
+| DML 构建 + `auto --fp16` | 返回 `UNSUPPORTED`、不换精度 | `...partition); fp16 needs DirectML and cannot fall back to the cpu provider`、`exit=4` |
+| CPU 构建 + `auto --fp16` | 走既有 fp16 拒绝，不提回落 | `fp16 inference needs the DirectML provider; the CPU provider runs fp32`、`exit=4` |
+| CPU 构建 + `auto` | 正常出数、无 `note` 行 | 12026 ms/tile、−2.20 dB/−0.0593、`exit=0` |
+| 清单修剪（单测） | 声明 `dml,cpu` + 只有 CPU | `backend_mask = cpu`、`GPU_PREFERRED` 清零、`reason = manifest declares cpu,dml; this build runs cpu` |
+| `ctest` 两个构建 | 2/2 | 2/2 / 2/2 |

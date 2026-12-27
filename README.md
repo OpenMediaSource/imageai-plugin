@@ -17,7 +17,8 @@ model that crashes the sandbox cannot take the viewer down with it.
 | Contract (`IVP_OP_AI_*`, `IvpAiConfig`, `IVP_OP_QUERY_MODELS`, `ai.h`) | implemented, `sdk-v1.5.0` |
 | Plugin ABI entry, dispatch, model manifest, perf snapshot | implemented |
 | Tile padding / crop / alpha handling | implemented and unit tested |
-| Inference backend | ONNX Runtime CPU EP (`src/backend_ort.cpp`), plus the DirectML EP **when the loaded runtime exports it**; `IVP_AI_BACKEND_AUTO` picks the fastest of those two. FP16 needs DirectML. Core ML / Vulkan are reported as unsupported |
+| Inference backend | ONNX Runtime CPU EP (`src/backend_ort.cpp`), plus the DirectML EP **when the loaded runtime exports it**; `IVP_AI_BACKEND_AUTO` picks the fastest of those two, and falls back to the CPU with a reason when DirectML refuses the graph. FP16 needs DirectML, so it never falls back. Core ML / Vulkan are reported as unsupported |
+| Manifest `backends` | What the manifest was measured on, not a promise: the plugin reports `backends` ∩ `SupportedBackends()` and appends "manifest declares X; this build runs Y" when it had to trim |
 | Manifest constraints | `min_width`/`min_height`/`max_width`/`max_height` are enforced against the padded tile the engine actually sees |
 | Weight integrity | `sha256` in the manifest is verified when the registry loads; a mismatch marks the model uninstalled with a reason instead of serving pixels |
 | Warmup | `IvpAiConfig.warmup` runs one extra inference on a freshly created session (cost, not pixels) |

@@ -10,6 +10,8 @@
 #   pwsh tools/fetch_onnxruntime.ps1                       # win-x64 cpu, 1.20.1
 #   pwsh tools/fetch_onnxruntime.ps1 -Platform linux-x64 -Version 1.20.1
 #   pwsh tools/fetch_onnxruntime.ps1 -Provider dml -Destination third_party/onnxruntime-dml
+#   pwsh tools/fetch_onnxruntime.ps1 -Version 1.24.4 -Provider dml -DmlVersion 1.15.4
+#       -Destination third_party/onnxruntime-dml-1244
 #
 # -Provider dml pulls microsoft.ml.onnxruntime.directml instead: a different
 # runtime file, the same headers. The plugin picks up DirectML from whatever
@@ -25,7 +27,11 @@ param(
     [string]$Platform = "win-x64",
     [ValidateSet("cpu", "dml")]
     [string]$Provider = "cpu",
-    [string]$Destination = ""
+    [string]$Destination = "",
+    # The DirectML.dll a runtime was built against. Pinned rather than "latest"
+    # so a tree can be reproduced; 1.15.2 is what the vendored 1.20.1 runtime
+    # shipped with, 1.15.4 is the newest and what 1.24.x is tested against.
+    [string]$DmlVersion = "1.15.2"
 )
 
 $ErrorActionPreference = "Stop"
@@ -77,11 +83,10 @@ if (Test-Path -LiteralPath $license) { Copy-Item -LiteralPath $license -Destinat
 if ($Provider -eq "dml")
 {
     if ($Platform -ne "win-x64") { throw "DirectML is a Windows x64 provider; -Platform $Platform is not supported" }
-    $dmlVersion = "1.15.2"
     $dmlPackage = "microsoft.ai.directml"
-    $dmlUrl = "https://globalcdn.nuget.org/packages/$dmlPackage.$dmlVersion.nupkg"
-    $dmlWork = Join-Path ([IO.Path]::GetTempPath()) "imageai-directml-$dmlVersion"
-    $dmlNupkg = Join-Path $dmlWork "$dmlPackage.$dmlVersion.nupkg"
+    $dmlUrl = "https://globalcdn.nuget.org/packages/$dmlPackage.$DmlVersion.nupkg"
+    $dmlWork = Join-Path ([IO.Path]::GetTempPath()) "imageai-directml-$DmlVersion"
+    $dmlNupkg = Join-Path $dmlWork "$dmlPackage.$DmlVersion.nupkg"
     New-Item -ItemType Directory -Force -Path $dmlWork | Out-Null
     if (-not (Test-Path -LiteralPath $dmlNupkg))
     {
@@ -94,7 +99,7 @@ if ($Provider -eq "dml")
     Copy-Item -LiteralPath $dmlNupkg -Destination $dmlZip -Force
     Expand-Archive -LiteralPath $dmlZip -DestinationPath $dmlExtract -Force
     $dmlDll = Join-Path $dmlExtract "bin\x64-win\DirectML.dll"
-    if (-not (Test-Path -LiteralPath $dmlDll)) { throw "no x64-win DirectML.dll in $dmlPackage.$dmlVersion" }
+    if (-not (Test-Path -LiteralPath $dmlDll)) { throw "no x64-win DirectML.dll in $dmlPackage.$DmlVersion" }
     Copy-Item -LiteralPath $dmlDll -Destination $Destination -Force
     # The tree is vendored, so the DirectML terms travel with it rather than
     # staying inside a temp extraction nobody sees.

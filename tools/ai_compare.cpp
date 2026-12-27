@@ -590,6 +590,11 @@ bool RunTiled(uint32_t opcode, const IvpAiConfig& config,
             total += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tileStart).count();
             ++tiles;
+            // A successful call can carry a reason: AUTO falling back from
+            // DirectML to the CPU is the case. Printed once, because reading the
+            // numbers below as GPU timings would be wrong.
+            if (!error.empty() && tiles == 1)
+                std::printf("note     : %s\n", error.c_str());
 
             const int srcX = halo * scale;
             const int srcY = halo * scale;
@@ -618,6 +623,7 @@ struct Options
     unsigned int seed = 1;
     bool scanHalo = false;
     bool allModels = false;
+    bool fp16 = false;
 };
 
 bool IsKnownOp(const std::string& op)
@@ -640,6 +646,8 @@ bool ParseArgs(int argc, char** argv, Options& options)
             options.model = argv[++i];
         else if (std::strcmp(argv[i], "--backend") == 0 && hasNext)
             options.backend = argv[++i];
+        else if (std::strcmp(argv[i], "--fp16") == 0)
+            options.fp16 = true;
         else if (std::strcmp(argv[i], "--gt") == 0 && hasNext)
             options.gt = argv[++i];
         else if (std::strcmp(argv[i], "--tile") == 0 && hasNext)
@@ -979,7 +987,7 @@ int main(int argc, char** argv)
     config.struct_size = sizeof(IvpAiConfig);
     config.enabled = 1;
     config.backend = BackendValue(options.backend);
-    config.precision = IVP_AI_PRECISION_AUTO;
+    config.precision = options.fp16 ? IVP_AI_PRECISION_FP16 : IVP_AI_PRECISION_AUTO;
     config.scale = opcode == IVP_OP_AI_SUPERRES ? scale : 0;
     // The halo below is cut from real pixels, so the plugin must not pad again.
     config.overlap = -1;
@@ -991,8 +999,9 @@ int main(int argc, char** argv)
     if (closedLoop)
         std::printf("input    : closed loop, %dx%d downscaled %dx from %s\n",
             input.width, input.height, scale, options.in.c_str());
-    std::printf("plan     : op %s, tile %d, halo %d, backend %s%s\n", options.op.c_str(),
+    std::printf("plan     : op %s, tile %d, halo %d, backend %s%s%s\n", options.op.c_str(),
         tile, halo, options.backend.c_str(),
+        options.fp16 ? ", fp16" : "",
         options.sigma > 0.0 ? ", noisy input" : ", clean input");
     if (options.sigma > 0.0)
         std::printf("noise    : sigma %.1f, seed %u\n", options.sigma, options.seed);

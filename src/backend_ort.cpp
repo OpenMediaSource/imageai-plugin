@@ -334,6 +334,19 @@ struct SessionSlot
     std::string outputName;
 };
 
+// ORT's DirectML session creation reports an unpatchable graph as "Exception
+// during initialization: " with nothing after the colon. Left as-is that reads
+// like a dropped detail, so collapse the empty case into an explicit statement.
+std::string Detail(const std::string& what)
+{
+    std::string text = what;
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == ':'))
+        text.pop_back();
+    if (text.empty() || text == "Exception during initialization")
+        return "the provider reported no reason";
+    return text;
+}
+
 std::string BuildSessionKey(const TileRequest& request, int32_t effectiveBackend)
 {
     // Backend and precision are part of the key: the same weights compiled with
@@ -509,7 +522,23 @@ SessionSlot* OrtBackend::Acquire(const TileRequest& request, int32_t effectiveBa
     }
     catch (const Ort::Exception& ex)
     {
-        error = std::string("failed to load model '") + request.modelId + "': " + ex.what();
+        if (effectiveBackend == IVP_AI_BACKEND_DML)
+        {
+            // Split out because this is the failure the vendored 1.20.1 DirectML
+            // build produces on a graph it cannot partition, and it arrives as
+            // "Exception during initialization: " with nothing after the colon:
+            // saying "failed to load model" would send the reader looking for a
+            // corrupt weight instead of a runtime limit.
+            error = std::string("DirectML rejected model '") + request.modelId + "': " +
+                Detail(ex.what()) +
+                " (the provider is installed; this graph is beyond what the runtime's "
+                "DirectML build can partition)";
+        }
+        else
+        {
+            error = std::string("failed to load model '") + request.modelId + "': " +
+                ex.what();
+        }
         return nullptr;
     }
 
@@ -562,6 +591,33 @@ IvpStatus OrtBackend::Run(const TileRequest& request, std::string& error)
     IvpStatus acquireStatus = IVP_STATUS_NOT_AVAILABLE;
     bool created = false;
     SessionSlot* slot = Acquire(request, effectiveBackend, error, acquireStatus, created);
+    if (slot == nullptr && effectiveBackend == IVP_AI_BACKEND_DML &&
+        request.backend == IVP_AI_BACKEND_AUTO)
+    {
+        // AUTO 的字面含义就是"用这个构建能跑的最快的 provider"，所以这里必须回落。
+        // 显式指定 DML 时不回落:用户点名要 GPU,给他 CPU 结果是静默降级。
+        // FP16 同样不回落:CPU provider 只有 fp32,悄悄改精度比报错更坏。
+        if (request.precision == IVP_AI_PRECISION_FP16)
+        {
+            error += "; fp16 needs DirectML and cannot fall back to the cpu provider";
+            return IVP_STATUS_UNSUPPORTED;
+        }
+        const std::string dmlError = error;
+        std::string cpuError;
+        effectiveBackend = IVP_AI_BACKEND_CPU;
+        acquireStatus = IVP_STATUS_NOT_AVAILABLE;
+        created = false;
+        slot = Acquire(request, effectiveBackend, cpuError, acquireStatus, created);
+        if (slot == nullptr)
+        {
+            error = dmlError + "; cpu fallback also failed: " + cpuError;
+            return acquireStatus;
+        }
+        // Kept in `error` although the call succeeds: the plugin copies a non-empty
+        // reason into last_error, so "this ran on the CPU although DirectML exists"
+        // stays visible instead of being inferred from timings.
+        error = "ran on cpu: " + dmlError;
+    }
     if (slot == nullptr)
         return acquireStatus;
 

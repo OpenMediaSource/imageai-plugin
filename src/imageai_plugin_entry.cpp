@@ -262,6 +262,11 @@ IvpStatus InvokeAi(Instance& instance, const IvpInvokeRequest* request,
         inputStride, static_cast<uint8_t*>(out.data), outputStride, error);
     if (status != IVP_STATUS_OK)
         return Fail(&instance, response, status, error.c_str());
+    // A successful call can still leave a reason behind: AUTO falling back from
+    // DirectML to CPU is the case. Keeping it in last_error means the host can
+    // show "ran on cpu because ..." without this op needing a status for it.
+    if (!error.empty())
+        instance.lastError = error;
 
     if (response->buffers != nullptr && response->buffer_count >= 2)
     {

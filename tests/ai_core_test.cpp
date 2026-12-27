@@ -227,7 +227,9 @@ void TestManifestSerialization()
     CHECK(std::strcmp(info->reason, "no supported inference backend in this build") == 0);
     CHECK(std::strcmp(info->id, "real-esrgan-x4") == 0);
 
-    // CPU engine present: now it is callable and the reason is cleared.
+    // CPU engine present: the model is callable, and because the manifest also
+    // declared dml the reported mask is trimmed to what this build runs and the
+    // reason names the trim instead of silently pretending GPU support exists.
     written = registry.Serialize(blob.data(), blob.size(), 0, false,
         IVP_CAP_AI_SUPERRES, 1u << IVP_AI_BACKEND_CPU);
     CHECK(written == sizeof(IvpAiModelHeader) + sizeof(IvpAiModelInfo));
@@ -236,7 +238,9 @@ void TestManifestSerialization()
     info = reinterpret_cast<const IvpAiModelInfo*>(
         blob.data() + sizeof(IvpAiModelHeader));
     CHECK((info->flags & IVP_AI_MODEL_FLAG_AVAILABLE) != 0);
-    CHECK(info->reason[0] == '\0');
+    CHECK((info->flags & IVP_AI_MODEL_FLAG_GPU_PREFERRED) == 0);
+    CHECK(info->backend_mask == (1u << IVP_AI_BACKEND_CPU));
+    CHECK(std::strcmp(info->reason, "manifest declares cpu,dml; this build runs cpu") == 0);
 
     // A buffer that fits the header but not one more record yields the header
     // only: a truncated record must never be emitted.

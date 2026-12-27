@@ -80,6 +80,22 @@ const NamedOpcode kBackendNames[] = {
     { "vulkan", IVP_AI_BACKEND_VULKAN },
 };
 
+// "dml,coreml" for a set of bits, so a trimmed manifest can name what it lost
+// instead of only saying that something changed.
+std::string MaskToText(uint32_t mask)
+{
+    std::string text;
+    for (const NamedOpcode& entry : kBackendNames)
+    {
+        if ((mask & (1u << entry.opcode)) == 0)
+            continue;
+        if (!text.empty())
+            text += ",";
+        text += entry.name;
+    }
+    return text;
+}
+
 int32_t ToInt(const std::string& value)
 {
     try
@@ -336,6 +352,16 @@ std::size_t ModelRegistry::Serialize(void* out, std::size_t capacity,
         const bool available = ModelIsAvailable(model, supportedBackends, reason);
         if (!available && !includeUnavailable)
             continue;
+        // Report what this build can run, not what the manifest hoped for: a
+        // manifest written on a machine with a working DirectML runtime should not
+        // make the host offer a GPU path here. The declared mask is only trimmed
+        // when it is disjoint-safe, i.e. something is left to run.
+        const uint32_t usableMask = model.backendMask & supportedBackends;
+        if (usableMask != 0 && usableMask != model.backendMask && reason.empty())
+        {
+            reason = "manifest declares " + MaskToText(model.backendMask) +
+                "; this build runs " + MaskToText(usableMask);
+        }
         // Records are all-or-nothing: a half record would make the host read
         // garbage past its own manifest bound.
         if (offset + sizeof(IvpAiModelInfo) > capacity)
@@ -344,7 +370,10 @@ std::size_t ModelRegistry::Serialize(void* out, std::size_t capacity,
         IvpAiModelInfo info{};
         info.struct_size = sizeof(IvpAiModelInfo);
         info.op_mask = model.opMask;
-        info.backend_mask = model.backendMask;
+        // The intersection, so the host never builds a GPU path off a manifest
+        // written elsewhere. Falling back to the declared mask only when nothing
+        // is left keeps an unavailable record self-describing.
+        info.backend_mask = usableMask != 0 ? usableMask : model.backendMask;
         info.scale = model.scale;
         info.min_width = model.minWidth;
         info.min_height = model.minHeight;
@@ -361,7 +390,7 @@ std::size_t ModelRegistry::Serialize(void* out, std::size_t capacity,
             info.flags |= IVP_AI_MODEL_FLAG_AVAILABLE;
         const uint32_t gpuBits = (1u << IVP_AI_BACKEND_DML) | (1u << IVP_AI_BACKEND_CORE_ML) |
             (1u << IVP_AI_BACKEND_VULKAN);
-        if ((model.backendMask & gpuBits) != 0)
+        if ((info.backend_mask & gpuBits) != 0)
             info.flags |= IVP_AI_MODEL_FLAG_GPU_PREFERRED;
         CopyText(info.id, sizeof(info.id), model.id);
         CopyText(info.name, sizeof(info.name), model.name);

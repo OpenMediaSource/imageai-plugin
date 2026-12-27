@@ -10,7 +10,9 @@
 ; older plugin.
 ;
 ;   ops        superres,restore,denoise,matting,inpaint,segment,caption
-;   backends   cpu,dml,coreml,vulkan  (the providers this model file was exported for)
+;   backends   cpu,dml,coreml,vulkan  (the providers this model file was measured
+;              on; the plugin reports the intersection with what the loaded
+;              runtime exports and says so in `reason` when it has to trim)
 ;   scale      upscale factor; omit or 0 for a 1:1 model
 ;   tile       recommended tile edge in pixels
 ;   overlap    recommended padding per side; must cover the model's receptive field

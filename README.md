@@ -55,6 +55,7 @@ tools/fetch_models.ps1      download/copy the weights in models.conf and verify 
 tools/make_test_model.py    generate the tiny ONNX fixtures used by the tests
 tools/ai_compare.cpp        real-photo diagnostics: PSNR/SSIM, tiled-vs-whole, halo scan, all models
 tools/check_tile_cross.py   run one tile through a separate onnxruntime and diff it against the plugin
+tools/dml_probe.cpp         bare ORT session, outside the plugin: does this runtime open this model on this provider
 tools/ai_smoke.cpp          end-to-end check of the built library through the plugin ABI
 cmake/package.cmake         release bundle
 cmake/plugins.conf.example  how ImageViewer's manifest refers to this plugin
@@ -234,6 +235,16 @@ runs one tile through a separate onnxruntime install and compares. A normalisati
 or channel-order mistake still produces a picture that looks like a model output;
 cross-checking turns it into a number (`max |delta| 1`, `PSNR 94.34 dB` on the
 Real-ESRGAN tile above).
+
+When a provider refuses a model, `tools/dml_probe.cpp` is the first thing to run:
+it builds a session with default options and no plugin code in the way, so
+`session failed` there means the runtime or the hardware, not this repository.
+On the development machine (2 GB GTX 960M) it reports
+`DmlGraphFusionHelper.cpp(588) ... 80004005` for Real-ESRGAN while the tiny
+fixtures open fine — DirectML fuses the whole graph at session creation, and this
+one does not fit. Upgrading the runtime to 1.24.x was measured and does not change
+that (doc/imageai-plan.md §17), so the manifest declares `backends = cpu` and
+`IVP_AI_BACKEND_AUTO` quietly falls back with a reason.
 
 ## Install into ImageViewer
 

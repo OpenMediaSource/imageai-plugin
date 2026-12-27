@@ -443,7 +443,7 @@ Real-ESRGAN 的 ONNX 是 **固定 1x3x224x224 输入**。原实现按「切出�
 
 同一张 240×135 输入、2 块 CPU：**15 575.60 ms/块**（合计约 31 s）。RRDB 23 块在 224² 上约 185 GFLOP，CPU 单会话这个量级属正常，但也说明**大图超分不可在 UI 线程做**，且 tile 越大越不划算——这是 P3 `batch_ai` 与宿主侧进度显示必须存在的原因。
 
-DirectML 在这张图上**会话创建失败**：本仓 `third_party/onnxruntime-dml`（ORT 1.20.1 + DirectML 1.15.2）抛 `Exception during initialization:` 且消息为空；同一模型在 python `onnxruntime-directml` 1.24.4 上 `1x3x224x224 → 1x3x896x896` 推理正常。小夹具在同运行时上 DML 可用（§13.5），所以不是 provider 接入的问题，而是 **1.20.1 的 DML 对这个 1189 节点图的能力缺口**。处理方向是升级 DML 运行时，而不是改代码；在此之前清单里的 `backends = cpu,dml` 对这张权重是**过度声明**，应以实测为准只写 `cpu`。
+DirectML 在这张图上**会话创建失败**：本仓 `third_party/onnxruntime-dml`（ORT 1.20.1 + DirectML 1.15.2）抛 `Exception during initialization:` 且消息为空。当时据此判断为「1.20.1 的 DML 对这个 1189 节点图的能力缺口」，并计划升级运行时——**这个判断在 §17 被推翻**：升到 1.24.x 同样失败，而「python 1.24.4 正常」那次实际输出全零。真实边界是显卡与驱动，不是运行时版本。清单里的 `backends = cpu,dml` 对这张权重是**过度声明**，只写 `cpu` 的结论不变。
 
 ### 14.5 P1-5 现状
 
@@ -454,7 +454,8 @@ DirectML 在这张图上**会话创建失败**：本仓 `third_party/onnxruntime
 | 真实 4× 权重装入与哈希校验 | 完成（BSD-3-Clause，sha256 通过） |
 | 真实权重质量基线数字 | 完成（14.3 表），但口径是 PSNR/SSIM，对感知型权重不作结论 |
 | 动态形状的 2× 可分发放权重重 | 仍未定：现有导出几乎都是固定 224，动态形状需自行导出（本机无 torch） |
-| DirectML 跑真实权重 | 阻塞于运行时版本（14.4） |
+| DirectML 跑真实权重 | 已定性：本机 2 GB Maxwell 融合不了该图，与运行时版本无关（§17） |
+
 
 ### 14.6 权重来源优先级
 
@@ -540,3 +541,51 @@ this graph is beyond what the runtime's DirectML build can partition)
 | CPU 构建 + `auto` | 正常出数、无 `note` 行 | 12026 ms/tile、−2.20 dB/−0.0593、`exit=0` |
 | 清单修剪（单测） | 声明 `dml,cpu` + 只有 CPU | `backend_mask = cpu`、`GPU_PREFERRED` 清零、`reason = manifest declares cpu,dml; this build runs cpu` |
 | `ctest` 两个构建 | 2/2 | 2/2 / 2/2 |
+
+## 17. DirectML 运行时升级试验（C）：结论是留在 1.20.1
+
+§14.4 当时把 DirectML 建会话失败归因于「1.20.1 的 DML 图能力缺口」，依据是同一模型在 python `onnxruntime-directml` 1.24.4 上「正常」。本轮把运行时换到 1.24.4 实测，结论与预期相反：**换版本不解锁，而且那个 python 对照本身是假成功**。
+
+### 17.1 做了什么
+
+| 步 | 动作 | 结果 |
+|---|---|---|
+| C1 | 从 NuGet 取 `Microsoft.ML.OnnxRuntime` 与 `.DirectML` 1.24.4 到独立目录 `third_party/onnxruntime-1244`、`third_party/onnxruntime-dml-1244`（不动现有 1.20.1 树） | 14.4 MB / 35.1 MB；`fetch_onnxruntime.ps1` 新增 `-DmlVersion`，DirectML.dll 沿用已验证的 1.15.2 |
+| C2 | 两个独立构建目录（`build-win-x64-1244`、`build-win-x64-dml-1244`）编译 + `ctest` | 都通过，2/2 / 2/2，头文件与库在 1.24 上无破坏 |
+| C3 | `--backend dml` 跑 Real-ESRGAN | 仍失败，但消息变具体：`DmlGraphFusionHelper.cpp(588) ... Exception(1) 80004005` |
+| C4 | 写 `tools/dml_probe.cpp`（裸 ORT、默认选项、不经插件）复现 | 同样失败 → 与插件的 session key、预算、选项无关 |
+| C5 | 横扫 1.24.1 / 1.24.2 / 1.24.3 | 同一行、同一错误码，逐版复现 |
+| C6 | 小模型对照（`denoise-gauss3`、`nearest-asym-2x`） | DML 上 `session ok`；插件里去噪 PSNR 33.61 dB，与 CPU 一致 |
+| C7 | 复查 python 那条「正常」 | **推翻**：DML 会话输出均值 0.0，`max|dml−cpu| = 0.7557`，正好等于 CPU 输出均值 → 全零 |
+
+### 17.2 为什么是这张卡
+
+失败点在**建会话的图融合阶段**，不在推理，因此与 tile 无关；Real-ESRGAN 的导出是固定 `1x3x224x224`，激活内存不随 tile 缩小，调小 tile 也无解。
+
+| 候选原因 | 支持证据 | 反对证据 |
+|---|---|---|
+| 驱动/特性级别不足（Maxwell FL 11_0，驱动 `30.0.14.7219` 为 2021 年） | 融合在 `CreateOperator` 一类调用上 E_FAIL；小图能融合说明 EP 与设备本身可用 | 未在别的卡上复现，无法排除显存 |
+| 2 GB 显存不足（融合需为整段图预分配 binding 与临时资源） | 1189 节点、64 通道、224² 固定形状；只有大图失败 | 同上 |
+| 运行时版本 | 已被 1.20.1～1.24.4 六个构建否定 | — |
+| 权重或插件代码 | 被 CPU 出图与裸探针否定 | — |
+
+两个候选原因指向同一个现实：这台机器的 GPU 路径对**这个规模**的模型不可用。要区分它们，最便宜的一步是用 `dml_probe <model> dml 1` 换 Intel HD 530（另一套驱动、共享内存）再跑一次；本轮未做，留待有需要时。
+
+### 17.3 决定
+
+- **不升级仓库内的运行时**：1.24.4 在这台机器上换不来 GPU 能力，却要多背约 6 MB（43.8 → 49.5 MB），且它的 DML 消息会把 `E:\_work\1\s\...` 这类构建内部路径漏进宿主可见的错误文本，观感比现在更差。
+- `third_party/onnxruntime{,-dml}` 保持 1.20.1；`model/models.conf` 的 `backends = cpu` 不变，理由从「运行时缺口」更正为「显卡与图规模」。
+- §16.3 的 AUTO→CPU 回落从「过渡措施」变成**长期形态**：它正是这台机器上的正常路径，回落说明必须继续可见。
+- 新增 `tools/dml_probe.cpp`：以后再遇到「provider 拒绝这张图」，先用它把插件排除掉，再谈改代码。
+- `tools/fetch_onnxruntime.ps1` 的 `-DmlVersion` 保留：换运行时是将来换卡/换权重时的正常动作，脚本要能复现当时的组合。
+
+### 17.4 验证
+
+| 用例 | 期望 | 实测 |
+|---|---|---|
+| 1.24.4 CPU / DML 构建 + ctest | 2/2 | 2/2 / 2/2 |
+| 1.24.4 DML + Real-ESRGAN | 失败且原因具体 | `DmlGraphFusionHelper.cpp(588)` / `80004005` |
+| 裸探针 + Real-ESRGAN（dml） | 与插件一致失败 | `session failed (dml): ... 80004005` |
+| 裸探针 + 去噪夹具（dml） | 建会话成功 | `session ok (dml)` |
+| 1.24.4 DML + 去噪（插件内） | 与 CPU 同分 | 33.61 dB，CPU 亦 33.61 dB |
+| python 1.24.4 DML 对照 | 输出应与 CPU 近似 | 全零，`max|dml−cpu| = 0.7557` |

@@ -18,6 +18,7 @@
 //              [--backend cpu|dml|auto] [--gt truth.ppm]
 //   ai_compare --in photo.ppm --scan-halo [--tile N] [--model ID]
 //   ai_compare --in photo.ppm --all-models [--backend ...]
+//   ai_compare --self-test
 //
 // --noise adds Gaussian noise (sigma in 8-bit levels, deterministic per --seed)
 // and then compares the result against the *clean* source, so the printed PSNR
@@ -38,6 +39,17 @@
 //
 // --all-models is the same check for every installed model and every op it
 // declares, as one table: the per-model seam guarantee, in one command.
+//
+// Quality is reported as four numbers, not one. PSNR and SSIM say "how close to
+// the truth"; MS-SSIM and GMSD say "how much of the structure survived", and
+// they are the ones a perceptual model is judged on - Real-ESRGAN is expected to
+// lose PSNR to bicubic and win MS-SSIM/GMSD, and a table that only had the first
+// two would report that as a plain regression.
+//
+// --self-test checks those four metrics against synthetic inputs whose answer is
+// known (identity, graded blur, exact round trip, undersized image) and needs
+// neither a photograph nor a model: a metric that is only plausible will end up
+// in a decision, so it has to be able to fail.
 
 #include <algorithm>
 #include <chrono>
@@ -47,6 +59,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -224,6 +237,62 @@ void UpscaleNearest(const Image& source, int scale, Image& destination)
     }
 }
 
+// Separable Gaussian blur, borders clamped. Only the self-test uses it, to turn
+// a sharp reference into a graded series of degradations whose metric ordering
+// is known in advance.
+void Blur(Image& image, double sigma)
+{
+    const int radius = std::max(1, static_cast<int>(std::ceil(sigma * 3.0)));
+    std::vector<double> kernel(static_cast<std::size_t>(radius) * 2 + 1);
+    double total = 0.0;
+    for (int k = -radius; k <= radius; ++k)
+    {
+        const double weight = std::exp(-(k * k) / (2.0 * sigma * sigma));
+        kernel[static_cast<std::size_t>(k + radius)] = weight;
+        total += weight;
+    }
+    for (double& weight : kernel)
+        weight /= total;
+
+    Image temporary = image;
+    for (int y = 0; y < image.height; ++y)
+    {
+        for (int x = 0; x < image.width; ++x)
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                double sum = 0.0;
+                for (int k = -radius; k <= radius; ++k)
+                {
+                    const int sx = std::clamp(x + k, 0, image.width - 1);
+                    sum += temporary.row(y)[static_cast<std::size_t>(sx) * 4 + c] *
+                        kernel[static_cast<std::size_t>(k + radius)];
+                }
+                image.row(y)[static_cast<std::size_t>(x) * 4 + c] = static_cast<unsigned char>(
+                    std::clamp(sum, 0.0, 255.0) + 0.5);
+            }
+        }
+    }
+    for (int y = 0; y < image.height; ++y)
+    {
+        for (int x = 0; x < image.width; ++x)
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                double sum = 0.0;
+                for (int k = -radius; k <= radius; ++k)
+                {
+                    const int sy = std::clamp(y + k, 0, image.height - 1);
+                    sum += temporary.row(sy)[static_cast<std::size_t>(x) * 4 + c] *
+                        kernel[static_cast<std::size_t>(k + radius)];
+                }
+                image.row(y)[static_cast<std::size_t>(x) * 4 + c] = static_cast<unsigned char>(
+                    std::clamp(sum, 0.0, 255.0) + 0.5);
+            }
+        }
+    }
+}
+
 // Three panels side by side: clean, input (noisy), result.
 bool WriteTriptych(const std::string& path, const Image& clean,
     const Image& input, const Image& result, std::string& error)
@@ -285,30 +354,35 @@ double Psnr(const Image& reference, const Image& candidate)
 // compares local mean/variance/covariance instead, so structure that came back
 // counts and structure that was smeared does not. Both are reported for that
 // reason - a run where PSNR drops while SSIM rises is a real, expected outcome.
-double Ssim(const Image& reference, const Image& candidate)
+//
+// All three metrics below work on luma only, as the SSIM literature does: a
+// chroma shift is not what these numbers are about.
+std::vector<double> LumaPlane(const Image& image)
 {
-    if (reference.width != candidate.width || reference.height != candidate.height)
-        return 0.0;
-    const int width = reference.width;
-    const int height = reference.height;
-    std::vector<double> lumaRef(static_cast<std::size_t>(width) * height);
-    std::vector<double> lumaCand(lumaRef.size());
-    for (std::size_t k = 0; k < lumaRef.size(); ++k)
+    std::vector<double> plane(static_cast<std::size_t>(image.width) * image.height);
+    for (std::size_t k = 0; k < plane.size(); ++k)
     {
-        lumaRef[k] = 0.299 * reference.rgba[k * 4 + 0] +
-            0.587 * reference.rgba[k * 4 + 1] + 0.114 * reference.rgba[k * 4 + 2];
-        lumaCand[k] = 0.299 * candidate.rgba[k * 4 + 0] +
-            0.587 * candidate.rgba[k * 4 + 1] + 0.114 * candidate.rgba[k * 4 + 2];
+        plane[k] = 0.299 * image.rgba[k * 4 + 0] +
+            0.587 * image.rgba[k * 4 + 1] + 0.114 * image.rgba[k * 4 + 2];
     }
+    return plane;
+}
 
-    // The canonical 8x8 window over a 4-pixel stride, clamped at the borders so
-    // small images still produce windows. Constants are the usual ones for
-    // 8-bit input (K1 = 0.01, K2 = 0.03, L = 255).
+// Mean of the 8x8 / stride-4 SSIM terms over one plane. `ssim` is the canonical
+// luminance x contrast-structure product; `cs` is the contrast-structure part
+// alone, which MS-SSIM needs at every scale except the coarsest.
+//
+// Constants are the usual ones for 8-bit input (K1 = 0.01, K2 = 0.03, L = 255),
+// and the window is clamped at the borders so small images still produce windows.
+void PlaneTerms(const std::vector<double>& reference, const std::vector<double>& candidate,
+    int width, int height, double& ssim, double& cs)
+{
     constexpr int kWindow = 8;
     constexpr int kStride = 4;
     constexpr double kC1 = 6.5025;    // (0.01 * 255)^2
     constexpr double kC2 = 58.5225;   // (0.03 * 255)^2
-    double total = 0.0;
+    double ssimTotal = 0.0;
+    double csTotal = 0.0;
     int windows = 0;
     for (int y0 = 0; y0 < height; y0 += kStride)
     {
@@ -329,8 +403,8 @@ double Ssim(const Image& reference, const Image& candidate)
                 const std::size_t row = static_cast<std::size_t>(y) * width;
                 for (int x = xBegin; x < xEnd; ++x)
                 {
-                    const double a = lumaRef[row + x];
-                    const double b = lumaCand[row + x];
+                    const double a = reference[row + x];
+                    const double b = candidate[row + x];
                     sumRef += a;
                     sumCand += b;
                     sumRefRef += a * a;
@@ -347,18 +421,205 @@ double Ssim(const Image& reference, const Image& candidate)
             const double varRef = sumRefRef / n - meanRef * meanRef;
             const double varCand = sumCandCand / n - meanCand * meanCand;
             const double covar = sumRefCand / n - meanRef * meanCand;
-            const double numerator = (2.0 * meanRef * meanCand + kC1) * (2.0 * covar + kC2);
-            const double denominator = (meanRef * meanRef + meanCand * meanCand + kC1) *
-                (varRef + varCand + kC2);
-            if (denominator != 0.0)
-            {
-                total += numerator / denominator;
-                ++windows;
-            }
+            const double luminance = (2.0 * meanRef * meanCand + kC1) /
+                (meanRef * meanRef + meanCand * meanCand + kC1);
+            const double structure = (2.0 * covar + kC2) / (varRef + varCand + kC2);
+            if (!std::isfinite(luminance) || !std::isfinite(structure))
+                continue;
+            ssimTotal += luminance * structure;
+            csTotal += structure;
+            ++windows;
         }
     }
-    return windows > 0 ? total / windows : 0.0;
+    ssim = windows > 0 ? ssimTotal / windows : 0.0;
+    cs = windows > 0 ? csTotal / windows : 0.0;
 }
+
+double Ssim(const Image& reference, const Image& candidate)
+{
+    if (reference.width != candidate.width || reference.height != candidate.height)
+        return 0.0;
+    double ssim = 0.0;
+    double cs = 0.0;
+    PlaneTerms(LumaPlane(reference), LumaPlane(candidate), reference.width,
+        reference.height, ssim, cs);
+    return ssim;
+}
+
+// 2x2 mean, borders clamped: the reduction MS-SSIM applies between scales. Kept
+// separate from BoxDownscale on purpose - that one works on RGBA for the closed
+// loop, this one has to stay in the plane the metrics live in.
+void HalvePlane(const std::vector<double>& source, int width, int height,
+    std::vector<double>& destination, int& destinationWidth, int& destinationHeight)
+{
+    destinationWidth = std::max(1, width / 2);
+    destinationHeight = std::max(1, height / 2);
+    destination.assign(static_cast<std::size_t>(destinationWidth) * destinationHeight, 0.0);
+    for (int y = 0; y < destinationHeight; ++y)
+    {
+        for (int x = 0; x < destinationWidth; ++x)
+        {
+            double sum = 0.0;
+            int count = 0;
+            for (int dy = 0; dy < 2; ++dy)
+            {
+                const int sy = std::min(height - 1, y * 2 + dy);
+                for (int dx = 0; dx < 2; ++dx)
+                {
+                    const int sx = std::min(width - 1, x * 2 + dx);
+                    sum += source[static_cast<std::size_t>(sy) * width + sx];
+                    ++count;
+                }
+            }
+            destination[static_cast<std::size_t>(y) * destinationWidth + x] = sum / count;
+        }
+    }
+}
+
+// A metric that could not be computed is not a zero: it prints as n/a so nobody
+// reads "0.0000" as "this model destroyed the image".
+//
+// Rotating buffers so several values can share one printf call: a std::string
+// passed through ... is undefined behaviour, and the table prints five at once.
+const char* MetricText(double value, int decimals)
+{
+    static thread_local char buffers[8][32];
+    static thread_local int slot = 0;
+    slot = (slot + 1) % 8;
+    char* buffer = buffers[slot];
+    if (!std::isfinite(value))
+        std::snprintf(buffer, sizeof(buffers[0]), "%s", "n/a");
+    else
+        std::snprintf(buffer, sizeof(buffers[0]), decimals == 2 ? "%.2f" : "%.4f", value);
+    return buffer;
+}
+
+// MS-SSIM (Wang 2003): five scales, contrast-structure multiplied across the
+// first four, luminance x contrast-structure at the coarsest. It exists here
+// because single-scale SSIM is dominated by local mean/variance at one
+// resolution, which is exactly the axis a super-resolution model moves along:
+// texture it invents reads as structure at fine scale and as noise at coarse.
+//
+// A small image cannot supply five scales. Rather than pad and invent detail,
+// the scales that exist are used and their weights renormalised; `scales` says
+// how many were available so the number can be read with that in mind.
+//
+// Returns NaN when the input is smaller than one SSIM window, which is not a
+// quality of zero and must not be printed as one.
+double MsSsim(const Image& reference, const Image& candidate, int& scales)
+{
+    scales = 0;
+    if (reference.width != candidate.width || reference.height != candidate.height)
+        return std::numeric_limits<double>::quiet_NaN();
+    // Below 32 px only two scales fit, and a 2-scale MS-SSIM is single-scale SSIM
+    // wearing a different name. Reporting n/a is the honest answer.
+    if (reference.width < 32 || reference.height < 32)
+        return std::numeric_limits<double>::quiet_NaN();
+    constexpr int kWindow = 8;
+    constexpr double kWeights[5] = { 0.0448, 0.2856, 0.3001, 0.2363, 0.1333 };
+
+    std::vector<double> refPlane = LumaPlane(reference);
+    std::vector<double> candPlane = LumaPlane(candidate);
+    int width = reference.width;
+    int height = reference.height;
+
+    std::vector<double> ssimAt;
+    std::vector<double> csAt;
+    while (scales < 5 && width >= kWindow && height >= kWindow)
+    {
+        double ssim = 0.0;
+        double cs = 0.0;
+        PlaneTerms(refPlane, candPlane, width, height, ssim, cs);
+        ssimAt.push_back(ssim);
+        csAt.push_back(cs);
+        ++scales;
+        if (scales == 5)
+            break;
+        std::vector<double> nextRef;
+        std::vector<double> nextCand;
+        int nextWidth = 0;
+        int nextHeight = 0;
+        HalvePlane(refPlane, width, height, nextRef, nextWidth, nextHeight);
+        HalvePlane(candPlane, width, height, nextCand, nextWidth, nextHeight);
+        refPlane.swap(nextRef);
+        candPlane.swap(nextCand);
+        width = nextWidth;
+        height = nextHeight;
+    }
+    if (scales == 0)
+        return std::numeric_limits<double>::quiet_NaN();
+
+    double weightSum = 0.0;
+    for (int k = 0; k < scales; ++k)
+        weightSum += kWeights[k];
+    double product = 1.0;
+    for (int k = 0; k < scales; ++k)
+    {
+        const double term = k + 1 == scales ? ssimAt[k] : csAt[k];
+        // A negative term has no real power; clamping keeps the product defined
+        // instead of turning it into NaN, and only happens on noise-level input.
+        product *= std::pow(std::max(term, 0.0), kWeights[k] / weightSum);
+    }
+    return product;
+}
+
+// Sobel magnitude, borders clamped.
+std::vector<double> GradientMagnitude(const std::vector<double>& plane, int width, int height)
+{
+    std::vector<double> gradient(plane.size(), 0.0);
+    for (int y = 0; y < height; ++y)
+    {
+        for (int x = 0; x < width; ++x)
+        {
+            const int xm = std::max(0, x - 1);
+            const int xp = std::min(width - 1, x + 1);
+            const int ym = std::max(0, y - 1);
+            const int yp = std::min(height - 1, y + 1);
+            const std::size_t rowM = static_cast<std::size_t>(ym) * width;
+            const std::size_t row0 = static_cast<std::size_t>(y) * width;
+            const std::size_t rowP = static_cast<std::size_t>(yp) * width;
+            const double gx = (plane[rowM + xp] + 2.0 * plane[row0 + xp] + plane[rowP + xp]) -
+                (plane[rowM + xm] + 2.0 * plane[row0 + xm] + plane[rowP + xm]);
+            const double gy = (plane[rowP + xm] + 2.0 * plane[rowP + x] + plane[rowP + xp]) -
+                (plane[rowM + xm] + 2.0 * plane[rowM + x] + plane[rowM + xp]);
+            gradient[row0 + x] = std::sqrt(gx * gx + gy * gy);
+        }
+    }
+    return gradient;
+}
+
+// GMSD (Xue 2014): compare gradient magnitudes instead of intensities, then
+// report how much that similarity varies across the image. Lower is better - a
+// model that restores edges gains on this axis while losing on PSNR, which is the
+// whole point of adding it. The constant is the paper's T = 170 for 8-bit input.
+double Gmsd(const Image& reference, const Image& candidate, double& mean)
+{
+    mean = 0.0;
+    if (reference.width != candidate.width || reference.height != candidate.height)
+        return std::numeric_limits<double>::quiet_NaN();
+    if (reference.width < 3 || reference.height < 3)
+        return std::numeric_limits<double>::quiet_NaN();
+    constexpr double kT = 170.0;
+    const std::vector<double> refGradient = GradientMagnitude(LumaPlane(reference),
+        reference.width, reference.height);
+    const std::vector<double> candGradient = GradientMagnitude(LumaPlane(candidate),
+        reference.width, reference.height);
+    double sum = 0.0;
+    double sumSquares = 0.0;
+    for (std::size_t k = 0; k < refGradient.size(); ++k)
+    {
+        const double a = refGradient[k];
+        const double b = candGradient[k];
+        const double similarity = (2.0 * a * b + kT) / (a * a + b * b + kT);
+        sum += similarity;
+        sumSquares += similarity * similarity;
+    }
+    const double n = static_cast<double>(refGradient.size());
+    mean = sum / n;
+    const double variance = std::max(0.0, sumSquares / n - mean * mean);
+    return std::sqrt(variance);
+}
+
 
 // Top-left region copy. A factor that does not divide the source leaves a few
 // rows or columns the closed loop cannot reproduce (240x135 shrunk by 4 is
@@ -624,6 +885,7 @@ struct Options
     bool scanHalo = false;
     bool allModels = false;
     bool fp16 = false;
+    bool selfTest = false;
 };
 
 bool IsKnownOp(const std::string& op)
@@ -662,12 +924,18 @@ bool ParseArgs(int argc, char** argv, Options& options)
             options.scanHalo = true;
         else if (std::strcmp(argv[i], "--all-models") == 0)
             options.allModels = true;
+        else if (std::strcmp(argv[i], "--self-test") == 0)
+            options.selfTest = true;
         else
         {
             std::fprintf(stderr, "ai_compare: unknown argument %s\n", argv[i]);
             return false;
         }
     }
+    // The self-test needs no photograph and no model: it checks the metrics
+    // themselves, so the usual required arguments do not apply to it.
+    if (options.selfTest)
+        return true;
     if (options.in.empty())
     {
         std::fprintf(stderr, "ai_compare: --in <photo.ppm> is required\n");
@@ -751,6 +1019,126 @@ int ScanHalo(uint32_t opcode, const IvpAiConfig& config,
     return -1;
 }
 
+// Checks the metrics against inputs whose answer is known, because a metric that
+// is merely plausible is worse than none: it will be quoted in a decision.
+//
+// Three properties, all of them falsifiable without a photograph or a model:
+//   - identity scores full marks (PSNR infinite, SSIM/MS-SSIM 1, GMSD 0);
+//   - a graded blur degrades every one of them monotonically;
+//   - an image below one SSIM window reports MS-SSIM as unavailable, not as 0.
+int SelfTest()
+{
+    int failures = 0;
+    auto check = [&failures](const char* name, bool passed, const std::string& detail)
+    {
+        std::printf("  %-38s %s%s%s\n", name, passed ? "ok" : "FAIL",
+            detail.empty() ? "" : "  ", detail.c_str());
+        if (!passed)
+            ++failures;
+    };
+
+    constexpr int kSize = 128;
+    Image truth;
+    truth.width = kSize;
+    truth.height = kSize;
+    truth.rgba.resize(static_cast<std::size_t>(kSize) * kSize * 4);
+    for (int y = 0; y < kSize; ++y)
+    {
+        for (int x = 0; x < kSize; ++x)
+        {
+            // A grating for texture plus hard blocks for edges: the two things a
+            // super-resolution model is judged on, in one image.
+            const double grating = 128.0 + 56.0 * std::sin(x * 0.55) * std::cos(y * 0.41);
+            const double block = ((x / 16) % 2 == (y / 16) % 2) ? 226.0 : 28.0;
+            const double value = ((x / 32) % 2 == 0) ? grating : block;
+            unsigned char* pixel = truth.row(y) + static_cast<std::size_t>(x) * 4;
+            pixel[0] = static_cast<unsigned char>(std::clamp(value, 0.0, 255.0) + 0.5);
+            pixel[1] = pixel[0];
+            pixel[2] = pixel[0];
+            pixel[3] = 255;
+        }
+    }
+
+    int scales = 0;
+    double gmsdMean = 0.0;
+    const double identityPsnr = Psnr(truth, truth);
+    const double identitySsim = Ssim(truth, truth);
+    const double identityMs = MsSsim(truth, truth, scales);
+    const double identityGmsd = Gmsd(truth, truth, gmsdMean);
+    check("identity PSNR is infinite", !std::isfinite(identityPsnr) || identityPsnr > 60.0,
+        "");
+    check("identity SSIM is 1", std::abs(identitySsim - 1.0) < 1e-9,
+        MetricText(identitySsim, 4));
+    check("identity MS-SSIM is 1", std::abs(identityMs - 1.0) < 1e-9,
+        MetricText(identityMs, 4));
+    check("identity GMSD is 0", std::abs(identityGmsd) < 1e-12, MetricText(identityGmsd, 4));
+    check("identity uses 5 scales", scales == 5, std::to_string(scales) + "/5");
+
+    const double sigmas[3] = { 0.5, 1.0, 2.0 };
+    double previousPsnr = identityPsnr;
+    double previousSsim = identitySsim;
+    double previousMs = identityMs;
+    double previousGmsd = identityGmsd;
+    bool psnrMonotone = true;
+    bool ssimMonotone = true;
+    bool msMonotone = true;
+    bool gmsdMonotone = true;
+    for (double sigma : sigmas)
+    {
+        Image candidate = truth;
+        Blur(candidate, sigma);
+        const double psnr = Psnr(truth, candidate);
+        const double ssim = Ssim(truth, candidate);
+        const double ms = MsSsim(truth, candidate, scales);
+        const double gmsd = Gmsd(truth, candidate, gmsdMean);
+        std::printf("  blur sigma %-4.1f %31s %8s %8s %8s %8s\n", sigma, "",
+            MetricText(psnr, 2), MetricText(ssim, 4), MetricText(ms, 4),
+            MetricText(gmsd, 4));
+        psnrMonotone = psnrMonotone && psnr < previousPsnr;
+        ssimMonotone = ssimMonotone && ssim < previousSsim;
+        msMonotone = msMonotone && ms < previousMs;
+        gmsdMonotone = gmsdMonotone && gmsd > previousGmsd;
+        previousPsnr = psnr;
+        previousSsim = ssim;
+        previousMs = ms;
+        previousGmsd = gmsd;
+    }
+    check("PSNR falls as blur rises", psnrMonotone, "");
+    check("SSIM falls as blur rises", ssimMonotone, "");
+    check("MS-SSIM falls as blur rises", msMonotone, "");
+    check("GMSD rises as blur rises", gmsdMonotone, "");
+
+    // The closed-loop fixture in its exact form: a source that is itself a nearest
+    // enlargement survives box-downscale + nearest-upscale untouched. That is the
+    // ceiling the real runs are read against, so it has to come back as full marks
+    // rather than "almost".
+    Image source;
+    UpscaleNearest(truth, 2, source);
+    Image downscaled;
+    BoxDownscale(source, 2, downscaled);
+    Image reopened;
+    UpscaleNearest(downscaled, 2, reopened);
+    check("nearest fixture round trips to PSNR 99",
+        Psnr(source, reopened) > 60.0, MetricText(Psnr(source, reopened), 2));
+    check("nearest fixture round trips to MS-SSIM 1",
+        std::abs(MsSsim(source, reopened, scales) - 1.0) < 1e-9,
+        MetricText(MsSsim(source, reopened, scales), 4));
+    check("nearest fixture round trips to GMSD 0",
+        std::abs(Gmsd(source, reopened, gmsdMean)) < 1e-12,
+        MetricText(Gmsd(source, reopened, gmsdMean), 4));
+
+    Image tiny;
+    tiny.width = 16;
+    tiny.height = 16;
+    tiny.rgba.assign(static_cast<std::size_t>(16) * 16 * 4, 128);
+    const double tinyMs = MsSsim(tiny, tiny, scales);
+    check("small image reports MS-SSIM as n/a", !std::isfinite(tinyMs),
+        "n/a at " + std::to_string(16) + " px");
+
+    std::printf("self-test: %s (%d failure(s))\n", failures == 0 ? "PASS" : "FAIL", failures);
+    return failures == 0 ? 0 : 5;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -758,6 +1146,8 @@ int main(int argc, char** argv)
     Options options;
     if (!ParseArgs(argc, argv, options))
         return 2;
+    if (options.selfTest)
+        return SelfTest();
 
     std::string error;
     Image clean;
@@ -1072,6 +1462,8 @@ int main(int argc, char** argv)
         nearestBaseline = CropTopLeft(nearestBaseline, qualityWidth, qualityHeight);
         bicubicBaseline = CropTopLeft(bicubicBaseline, qualityWidth, qualityHeight);
         const Image resultRegion = CropTopLeft(result, qualityWidth, qualityHeight);
+        int msScales = 0;
+        double gmsdMean = 0.0;
 
         if (cropped)
             std::printf("compare  : %dx%d of %dx%d, factor %d does not divide the "
@@ -1079,17 +1471,36 @@ int main(int argc, char** argv)
                 qualityWidth, qualityHeight, truth->width, truth->height, scale,
                 truth->height - qualityHeight, truth->width - qualityWidth);
 
-        std::printf("quality  : %-10s %8s %8s\n", "vs truth", "PSNR", "SSIM");
-        std::printf("           %-10s %8.2f %8.4f\n", "nearest",
-            Psnr(truthRegion, nearestBaseline), Ssim(truthRegion, nearestBaseline));
-        std::printf("           %-10s %8.2f %8.4f\n", "bicubic",
-            Psnr(truthRegion, bicubicBaseline), Ssim(truthRegion, bicubicBaseline));
-        std::printf("           %-10s %8.2f %8.4f  (%s)\n", model->id.c_str(),
-            Psnr(truthRegion, resultRegion), Ssim(truthRegion, resultRegion),
-            closedLoop ? "closed loop" : "gt supplied");
-        const double gain = Psnr(truthRegion, resultRegion) - Psnr(truthRegion, bicubicBaseline);
-        std::printf("delta    : %+.2f dB PSNR, %+.4f SSIM vs bicubic\n", gain,
-            Ssim(truthRegion, resultRegion) - Ssim(truthRegion, bicubicBaseline));
+        std::printf("quality  : %-10s %8s %8s %8s %8s\n", "vs truth", "PSNR", "SSIM",
+            "MS-SSIM", "GMSD");
+        std::printf("           %-10s %8s %8s %8s %8s\n", "nearest",
+            MetricText(Psnr(truthRegion, nearestBaseline), 2),
+            MetricText(Ssim(truthRegion, nearestBaseline), 4),
+            MetricText(MsSsim(truthRegion, nearestBaseline, msScales), 4),
+            MetricText(Gmsd(truthRegion, nearestBaseline, gmsdMean), 4));
+        std::printf("           %-10s %8s %8s %8s %8s\n", "bicubic",
+            MetricText(Psnr(truthRegion, bicubicBaseline), 2),
+            MetricText(Ssim(truthRegion, bicubicBaseline), 4),
+            MetricText(MsSsim(truthRegion, bicubicBaseline, msScales), 4),
+            MetricText(Gmsd(truthRegion, bicubicBaseline, gmsdMean), 4));
+        const double modelPsnr = Psnr(truthRegion, resultRegion);
+        const double modelSsim = Ssim(truthRegion, resultRegion);
+        const double modelMs = MsSsim(truthRegion, resultRegion, msScales);
+        const double modelGmsd = Gmsd(truthRegion, resultRegion, gmsdMean);
+        std::printf("           %-10s %8s %8s %8s %8s  (%s)\n", model->id.c_str(),
+            MetricText(modelPsnr, 2), MetricText(modelSsim, 4), MetricText(modelMs, 4),
+            MetricText(modelGmsd, 4), closedLoop ? "closed loop" : "gt supplied");
+
+        const double gain = modelPsnr - Psnr(truthRegion, bicubicBaseline);
+        const double ssimGain = modelSsim - Ssim(truthRegion, bicubicBaseline);
+        const double msGain = modelMs - MsSsim(truthRegion, bicubicBaseline, msScales);
+        // GMSD is the one column where lower is better, so its delta keeps the
+        // sign of the metric rather than the sign of "better".
+        const double gmsdGain = modelGmsd - Gmsd(truthRegion, bicubicBaseline, gmsdMean);
+        std::printf("delta    : %+.2f dB PSNR, %+.4f SSIM, %+.4f MS-SSIM, %+.4f GMSD "
+            "vs bicubic\n", gain, ssimGain, msGain, gmsdGain);
+        std::printf("legend   : PSNR, SSIM and MS-SSIM higher is better; GMSD lower is "
+            "better; MS-SSIM used %d scale(s)\n", msScales);
     }
 
     std::error_code code;

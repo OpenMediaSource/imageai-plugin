@@ -53,7 +53,7 @@ tests/ai_core_test.cpp      headless tests: manifest, tiling, perf, sha256, real
 tools/fetch_onnxruntime.ps1 regenerate third_party/onnxruntime{,-dml} from NuGet (-Provider cpu|dml)
 tools/fetch_models.ps1      download/copy the weights in models.conf and verify their sha256
 tools/make_test_model.py    generate the tiny ONNX fixtures used by the tests
-tools/ai_compare.cpp        real-photo diagnostics: PSNR/SSIM, tiled-vs-whole, halo scan, all models
+tools/ai_compare.cpp        real-photo diagnostics: PSNR/SSIM/MS-SSIM/GMSD, tiled-vs-whole, halo scan, all models, metric self-test
 tools/check_tile_cross.py   run one tile through a separate onnxruntime and diff it against the plugin
 tools/dml_probe.cpp         bare ORT session, outside the plugin: does this runtime open this model on this provider
 tools/ai_smoke.cpp          end-to-end check of the built library through the plugin ABI
@@ -189,6 +189,7 @@ ffmpeg -i photo.jpg -pix_fmt rgb24 photo.ppm
 imageai_compare --in photo.ppm --out compare --op denoise --noise 12 --seed 7
 imageai_compare --in photo.ppm --scan-halo --op denoise --tile 256
 imageai_compare --in photo.ppm --all-models --backend dml
+imageai_compare --self-test
 ```
 
 `--scan-halo` walks the halo from zero and reports the first width whose tiled
@@ -202,11 +203,12 @@ A super-resolution run also prints quality, because tiling correctness says
 nothing about whether the upscale is any good:
 
 ```text
-quality  : vs truth       PSNR     SSIM
-           nearest       30.03   0.8244
-           bicubic       31.71   0.8654
-           real-esrgan-x4plus    28.10   0.7928  (closed loop)
-delta    : -3.60 dB PSNR, -0.0726 SSIM vs bicubic
+quality  : vs truth       PSNR     SSIM  MS-SSIM     GMSD
+           nearest       30.03   0.8244   0.9651   0.3133
+           bicubic       31.71   0.8654   0.9704   0.2018
+           real-esrgan-x4plus    28.10   0.7928   0.9349   0.2087  (closed loop)
+delta    : -3.60 dB PSNR, -0.0726 SSIM, -0.0356 MS-SSIM, +0.0068 GMSD vs bicubic
+legend   : PSNR, SSIM and MS-SSIM higher is better; GMSD lower is better; MS-SSIM used 5 scale(s)
 ```
 
 Both baselines are computed from the same input the model saw, so the three rows
@@ -215,6 +217,25 @@ box-downscaled by the model's factor and the original becomes the truth - which
 is the only option without a dataset. SSIM is printed next to PSNR because MSE
 rewards blur, and a perceptual weight can legitimately lose on PSNR while looking
 better; the contact sheet is the third opinion.
+
+PSNR and SSIM both average over local intensity error, which is why they cannot
+separate "restored the edges" from "smoothed them". MS-SSIM compares
+contrast-structure across five scales (the coarsest one carries the luminance
+term) and GMSD compares Sobel gradient fields and reports how much that agreement
+varies - lower is better, the only column where that is true. On the table above
+Real-ESRGAN loses all four to bicubic in a box-downscale closed loop, and that is
+the expected answer rather than a disappointment: an area average is the
+degradation bicubic inverts almost optimally, while Real-ESRGAN is trained for
+camera blur and compression. What the two extra columns buy is the ability to say
+so out loud instead of guessing from one number, and `--gt` is the way to measure
+the case the loop cannot model.
+
+MS-SSIM needs five scales; an image below 32 px reports `n/a` rather than a
+number nobody should quote, and small images print how many scales were actually
+used. `--self-test` checks all four metrics without a photograph or a model:
+identity scores full marks, a graded blur degrades every one monotonically, a
+nearest-upscaled source survives the closed loop untouched, and an undersized
+image reports `n/a`.
 
 A factor does not always divide the source: 240x135 shrunk by 4 is 60x33 and comes
 back as 240x132, three rows short of the truth. Rather than refuse to measure, the

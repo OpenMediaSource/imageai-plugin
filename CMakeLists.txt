@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(imageai-plugin VERSION 0.2.2 LANGUAGES C CXX)
+project(imageai-plugin VERSION 0.2.3 LANGUAGES C CXX)
 
 # AI image plugin for ImageViewer: inference-based super-resolution, restoration
 # and denoising, loaded out-of-process by ivplugin-host. The contract lives in

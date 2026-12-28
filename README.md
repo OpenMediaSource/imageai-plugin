@@ -104,11 +104,21 @@ ctest --test-dir build-win-x64 -C Release             # both tests
 ```
 
 `imageai_smoke` is the end-to-end counterpart: it loads the built library through
-`ivPluginGetApiV1`, checks the ABI and the manifest, then compares a two-tile pass
-with a real halo against one untiled pass, byte for byte.
+`ivPluginGetApiV1`, checks the ABI and the manifest, then drives the model the
+manifest reports as installed. Sizes come from that model rather than from the
+tool: the image is `max(32x24, min_*)`, the target buffer is that times the
+model's `scale`, and the halo is left to the plugin (`overlap = 0`). A model that
+accepts the small smoke image - the dynamic fixtures - also gets the tiling
+assertion: a two-tile pass with a real halo must equal one untiled pass, byte for
+byte. A fixed-input weight takes a single pass at its declared minimum instead,
+and says so: laying a tile chain around an input the graph insists on is not
+something the harness can do, and `imageai_core_test` already covers the halo the
+plugin derives for such a shape.
 
 ```bash
 imageai_smoke build-win-x64/Release/imageai_plugin.dll --models tests/models
+imageai_smoke build-win-x64/Release/imageai_plugin.dll --models model           # Real-ESRGAN x4plus
+imageai_smoke build-win-x64/Release/imageai_plugin.dll --models tests/models --model fixed-up2x
 ```
 
 ## Contract in one screen

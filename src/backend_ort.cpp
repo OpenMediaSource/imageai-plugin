@@ -26,6 +26,7 @@
 #include <exception>
 #include <filesystem>
 #include <list>
+#include <map>
 #include <system_error>
 #include <memory>
 #include <mutex>
@@ -332,6 +333,9 @@ struct SessionSlot
     std::unique_ptr<Ort::Session> session;
     std::string inputName;
     std::string outputName;
+    // Read once at load time: 0 means the exporter left that axis dynamic.
+    int fixedWidth = 0;
+    int fixedHeight = 0;
 };
 
 // ORT's DirectML session creation reports an unpatchable graph as "Exception
@@ -425,6 +429,7 @@ public:
     IvpStatus Run(const TileRequest& request, std::string& error) override;
     void Reset() override;
     uint32_t SupportedBackends() const override;
+    void InputSize(const TileRequest& request, int& width, int& height) override;
 
 private:
     SessionSlot* Acquire(const TileRequest& request, int32_t effectiveBackend,
@@ -433,6 +438,11 @@ private:
 
     std::mutex lock_;
     std::list<SessionSlot> slots_;
+    // Baked-in input size per weight path, kept apart from the session cache: the
+    // answer does not depend on the provider, and the plan asks for it before a
+    // session exists. Without it a provider this card refuses would be retried -
+    // and fail - on every query, which is seconds of nothing.
+    std::map<std::string, std::pair<int, int>> sizes_;
 };
 
 uint32_t OrtBackend::SupportedBackends() const
@@ -453,6 +463,58 @@ void OrtBackend::Reset()
 {
     std::lock_guard<std::mutex> guard(lock_);
     slots_.clear();
+}
+
+void OrtBackend::InputSize(const TileRequest& request, int& width, int& height)
+{
+    width = 0;
+    height = 0;
+    if (request.weights.empty())
+        return;
+    {
+        std::lock_guard<std::mutex> guard(lock_);
+        const auto known = sizes_.find(request.weights);
+        if (known != sizes_.end())
+        {
+            width = known->second.first;
+            height = known->second.second;
+            return;
+        }
+    }
+    std::string error;
+    if (!EnsureRuntime(error))
+        return;
+    int32_t effectiveBackend = IVP_AI_BACKEND_CPU;
+    if (!ResolveBackend(request.backend, effectiveBackend, error))
+        return;
+    // fp16 lives on DirectML only; asking the CPU provider for a session would
+    // build one whose key no run ever matches.
+    if (request.precision == IVP_AI_PRECISION_FP16 &&
+        effectiveBackend != IVP_AI_BACKEND_DML)
+    {
+        return;
+    }
+
+    // Reading the baked-in shape means loading the model, so this pays for a
+    // session. Best effort by contract: every failure below leaves "unknown" and
+    // the caller falls back to the manifest, because a geometry query must never
+    // be the reason a run fails. On AUTO the CPU retry matters here: the shape is
+    // the same whichever provider ends up running, and the DirectML session that
+    // cannot be created on this card would otherwise throw the answer away.
+    std::lock_guard<std::mutex> guard(lock_);
+    IvpStatus status = IVP_STATUS_NOT_AVAILABLE;
+    bool created = false;
+    SessionSlot* slot = Acquire(request, effectiveBackend, error, status, created);
+    if (slot == nullptr && request.backend == IVP_AI_BACKEND_AUTO)
+    {
+        error.clear();
+        slot = Acquire(request, IVP_AI_BACKEND_CPU, error, status, created);
+    }
+    if (slot == nullptr)
+        return;
+    width = slot->fixedWidth;
+    height = slot->fixedHeight;
+    sizes_[request.weights] = std::make_pair(width, height);
 }
 
 SessionSlot* OrtBackend::Acquire(const TileRequest& request, int32_t effectiveBackend,
@@ -519,6 +581,16 @@ SessionSlot* OrtBackend::Acquire(const TileRequest& request, int32_t effectiveBa
         Ort::AllocatorWithDefaultOptions allocator;
         slot.inputName = slot.session->GetInputNameAllocated(0, allocator).get();
         slot.outputName = slot.session->GetOutputNameAllocated(0, allocator).get();
+        // What the exporter baked in, asked once so the tiling loop can derive
+        // a halo that lands exactly on it. Dynamic axes arrive as -1 or as a
+        // symbolic name and answer 0 here, i.e. "no constraint".
+        const std::vector<std::int64_t> inputShape =
+            slot.session->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+        if (inputShape.size() == 4 && inputShape[2] > 0 && inputShape[3] > 0)
+        {
+            slot.fixedHeight = static_cast<int>(inputShape[2]);
+            slot.fixedWidth = static_cast<int>(inputShape[3]);
+        }
     }
     catch (const Ort::Exception& ex)
     {

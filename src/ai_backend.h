@@ -67,6 +67,19 @@ public:
     // build has no engine", which is what the model manifest reports so the
     // host does not offer a model that cannot run.
     virtual uint32_t SupportedBackends() const = 0;
+
+    // The input size the exporter baked into these weights, without running
+    // anything. `0` on either axis means "dynamic" - and also "this backend
+    // cannot say", which is why this cannot fail and why the caller keeps the
+    // manifest as its fallback. A fixed size is a real constraint: the padded
+    // tile has to be exactly that, so the halo is derived from it rather than
+    // from the manifest's `overlap` hint.
+    virtual void InputSize(const TileRequest& request, int& width, int& height)
+    {
+        (void)request;
+        width = 0;
+        height = 0;
+    }
 };
 
 std::unique_ptr<AiBackend> CreateAiBackend();

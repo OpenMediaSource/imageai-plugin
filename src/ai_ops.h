@@ -32,6 +32,16 @@ int ResolveScale(uint32_t opcode, const IvpAiConfig& config, const ModelSpec& mo
 uint32_t ResolveOverlap(const IvpAiConfig& config, const ModelSpec& model,
     int width, int height);
 
+// The halo one tile actually needs, which is not always the manifest's hint: a
+// weight file exported for a fixed 224x224 input accepts nothing else, so the
+// padded footprint has to land exactly on that size and the halo follows from
+// the tile. When the caller left the halo to the plugin this is derived and the
+// manifest only breaks ties; when the caller named one, a conflict is reported
+// rather than silently overruled. `config.overlap < 0` (real halo pixels already
+// cut by the host) is a named choice too, and is checked against the fixed size.
+IvpStatus ResolveHalo(const IvpAiConfig& config, const ModelSpec& model,
+    AiBackend& backend, int width, int height, uint32_t& halo, std::string& error);
+
 // The manifest's size window, applied to the padded footprint the engine sees.
 // A weight file exported for 64 px patches misbehaves on an 8 px one, and a
 // silent 3000 px activation is a memory blow-up, so both ends are refused with a

@@ -107,6 +107,93 @@ uint32_t ResolveOverlap(const IvpAiConfig& config, const ModelSpec& model,
     return overlap;
 }
 
+// Asks the backend for the size the exporter baked in. A zero answer means
+// "dynamic" or "not known", and both leave the manifest in charge.
+namespace {
+
+bool QueryFixedInput(const IvpAiConfig& config, const ModelSpec& model,
+    AiBackend& backend, int& width, int& height)
+{
+    TileRequest probe;
+    probe.backend = config.backend;
+    probe.precision = config.precision;
+    probe.modelId = model.id;
+    probe.weights = model.weights;
+    backend.InputSize(probe, width, height);
+    return width > 0 && height > 0;
+}
+
+std::string FixedInputText(int width, int height)
+{
+    return std::to_string(width) + "x" + std::to_string(height);
+}
+
+} // namespace
+
+IvpStatus ResolveHalo(const IvpAiConfig& config, const ModelSpec& model,
+    AiBackend& backend, int width, int height, uint32_t& halo, std::string& error)
+{
+    halo = ResolveOverlap(config, model, width, height);
+
+    int fixedWidth = 0;
+    int fixedHeight = 0;
+    if (!QueryFixedInput(config, model, backend, fixedWidth, fixedHeight))
+        return IVP_STATUS_OK;
+
+    const int paddedWidth = width + static_cast<int>(halo) * 2;
+    const int paddedHeight = height + static_cast<int>(halo) * 2;
+    if (paddedWidth == fixedWidth && paddedHeight == fixedHeight)
+        return IVP_STATUS_OK;
+
+    const std::string fixed = FixedInputText(fixedWidth, fixedHeight);
+    if (config.overlap != 0)
+    {
+        // Two named choices, and neither can be satisfied quietly: 0 is the only
+        // value that means "you decide", a positive one is an explicit halo and a
+        // negative one is the host's real-halo contract. Overriding either would
+        // change what the caller asked for without saying so.
+        error = "model '" + model.id + "' has a fixed input " + fixed + "; a tile of " +
+            FixedInputText(width, height) + " with " +
+            (config.overlap < 0 ? "no padding (overlap -1)" :
+                "a halo of " + std::to_string(halo)) + " pads to " +
+            FixedInputText(paddedWidth, paddedHeight) + ", which it will not accept";
+        return IVP_STATUS_INVALID_ARGUMENT;
+    }
+
+    // The caller left the halo to the plugin, so the fixed input decides it. One
+    // halo per side means both axes must need the same growth, and it must be
+    // even: a 224x224 export cannot be fed from a 240x135 tile at all, and saying
+    // so here is better than an "Expected: 224 Got: 240" from inside the runtime.
+    const int growWidth = fixedWidth - width;
+    const int growHeight = fixedHeight - height;
+    if (growWidth < 0 || growHeight < 0)
+    {
+        error = "model '" + model.id + "' has a fixed input " + fixed + ", and tile " +
+            FixedInputText(width, height) + " is larger than it; use a tile of at most " +
+            fixed;
+        return IVP_STATUS_INVALID_ARGUMENT;
+    }
+    if (growWidth != growHeight || (growWidth % 2) != 0)
+    {
+        error = "model '" + model.id + "' has a fixed input " + fixed + "; tile " +
+            FixedInputText(width, height) + " cannot be padded to it (that needs " +
+            std::to_string(growWidth) + "x" + std::to_string(growHeight) +
+            " px of growth, and the SDK pads equally on all four sides); use a tile " +
+            "with the same width/height difference as the model - for a square " +
+            "export, a square tile";
+        return IVP_STATUS_INVALID_ARGUMENT;
+    }
+    halo = static_cast<uint32_t>(growWidth / 2);
+    if (static_cast<int>(halo) > (std::min(width, height) - 1) / 2)
+    {
+        error = "model '" + model.id + "' needs a halo of " + std::to_string(halo) +
+            " to reach its fixed input " + fixed + ", and that leaves tile " +
+            FixedInputText(width, height) + " no interior pixels; use a larger tile";
+        return IVP_STATUS_INVALID_ARGUMENT;
+    }
+    return IVP_STATUS_OK;
+}
+
 IvpStatus RunTile(uint32_t opcode, const IvpAiConfig& config, const ModelSpec& model,
     AiBackend& backend, const uint8_t* input, int width, int height,
     int inputStride, uint8_t* output, int outputStride, std::string& error)
@@ -134,7 +221,12 @@ IvpStatus RunTile(uint32_t opcode, const IvpAiConfig& config, const ModelSpec& m
         return IVP_STATUS_INVALID_ARGUMENT;
     }
 
-    const int padding = static_cast<int>(ResolveOverlap(config, model, width, height));
+    uint32_t halo = 0;
+    const IvpStatus haloStatus = ResolveHalo(config, model, backend, width, height, halo,
+        error);
+    if (haloStatus != IVP_STATUS_OK)
+        return haloStatus;
+    const int padding = static_cast<int>(halo);
     const int paddedWidth = width + padding * 2;
     const int paddedHeight = height + padding * 2;
 

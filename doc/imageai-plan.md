@@ -647,3 +647,57 @@ legend   : PSNR, SSIM and MS-SSIM higher is better; GMSD lower is better; MS-SSI
 4x 闭环的判定点原本是「Real-ESRGAN 应在 MS-SSIM/GMSD 上赢 bicubic 却输 PSNR」。实测**四项全输**（`−3.60 dB / −0.0726 / −0.0356 MS-SSIM / +0.0068 GMSD`），按事前约定照实记录，并给出解释：闭环的退化是 2x2 面积平均，bicubic 对这种退化近乎最优；Real-ESRGAN 训练时面对的是相机模糊与压缩，它的优势要 `--gt` 用真实退化对才测得出来。所以本轮补的是**口径**而不是**分数**：现在能说「模型在梯度一致性上离 bicubic 差 0.0068」而不再只有一句「PSNR 掉了」，而「感知权重是否值得」这个问题仍需要 `--gt` 数据集，不能靠闭环回答。
 
 下一步若要继续这条线，优先级是：`--gt` 真实退化对（相机 + JPEG）、在 `ivplugin-bench` 的 AI 场景里固定同一组指标，而不是继续加第五个指标。
+
+## 19. 固定输入形状自证（E′）：halo 由模型给，不由清单猜
+
+真实超分权重几乎都是「固定形状导出」：Real-ESRGAN 只认 `1x3x224x224`。§16/§17 之前把这件事写成「清单里 `tile = 200`、`overlap = 12`」，因为 `200 + 2×12 = 224` 正好凑上。这个凑法是脆的：谁改其中一个数字，运行时就报 `Expected: 224 Got: 240`，而报错位置在引擎内部，看上去像权重坏了。本轮让插件自己读出模型声明的输入尺寸，把 halo 从清单的猜测变成由模型推导。
+
+### 19.1 做法
+
+| 层 | 改动 | 说明 |
+|---|---|---|
+| 后端接口 | `AiBackend::InputSize(request, w, h)`，默认返回 `0/0` | 「不知道」和「动态」都是 0，因此它可以无条件调用、也不会失败；没有引擎时（`backend_null`）自动落到清单 |
+| ORT 后端 | 建会话时读 `GetInputTypeInfo(0)` 的 shape，存进 `SessionSlot.fixedWidth/Height`；`InputSize()` 按权重路径缓存答案 | 形状与 provider 无关，所以 AUTO 下 DirectML 建会话失败会改用 CPU 再探一次——否则这台机器上永远问不出 224 |
+| 分块语义 | 新增 `ResolveHalo()`：先按原语义算 halo，再用固定尺寸校验 | 只有 `config.overlap == 0`（「插件决定」）允许被模型覆盖；显式 halo 与 `overlap = -1`（宿主已切好真实 halo）都是具名选择，冲突时返回 `INVALID_ARGUMENT` |
+| 工具 | `ai_compare` 的 `ResolvePlan` 走同一函数并打印 `fixed :` 行；推导失败时打 `plan note:` | `--tile 216` 现在自动得 halo 4，不需要手配 |
+
+### 19.2 为什么不让插件自己改 tile
+
+`tile` 是宿主的分块策略：宿主决定进度粒度、取消粒度和显存峰值，插件单方面改掉它，宿主回填的矩形就和它以为的不一致。所以插件只做两件事——**报出约束**（`fixed :` 行 / 错误文本）和**在允许的地方推导 halo**。宿主侧 `IvpAiModelInfo` 已有 `tile_size`/`overlap`/`min_*`/`max_*`，不需要新契约字段，因此本轮**没有动 SDK**。
+
+边界处不需要特例：`ai_compare` 的 `RunTiled` 本来就把每个 tile 拼成固定的 `tile + 2*halo` 画布（边缘用像素复制），所以右/下边界的 tile 与内部 tile 尺寸相同，固定尺寸模型在边界不会退化。
+
+### 19.3 新夹具 `fixed-up2x`
+
+`tools/make_test_model.py` 增加第三个夹具：同一个 nearest 2× 图，但输入冻结为 `1x3x64x64`。清单里**故意**写 `tile = 48`、`overlap = 4`（`48 + 8 = 56`，64×64 会拒），用来证明插件推导出 8 而不是照抄 4。清单里加了注释说明「不要"修正"这两个数字」。
+
+`tests/ai_core_test.cpp` 新增 `TestFixedShapeHalo()`，五条断言：
+
+| 断言 | 含义 |
+|---|---|
+| `InputSize` 报 64×64 | 后端能自证，且不需要跑一次推理 |
+| `ResolveHalo(tile 48, overlap 0)` == 8 | 推导胜过清单的 4 |
+| `ResolveHalo(tile 48, overlap 4)` == `INVALID_ARGUMENT`，文本含 `fixed input 64x64` | 具名 halo 冲突被拒，不被静默覆盖 |
+| `ResolveHalo(tile 64x32)` == `INVALID_ARGUMENT` | 形状不可能满足时前置报错 |
+| `RunTile(tile 48)` 逐像素等于 nearest 2× | 推导出的 halo 真的让引擎看到 64×64；同时原 tile 配错 halo 的 `RunTile` 返回 `INVALID_ARGUMENT` |
+
+acceptance 测试的模型选择从 `FindForOp(SUPERRES)` 改为显式的 `Find("tile-up2x")`：目录里多了一个固定形状的 superres 权重，靠「第一个匹配」会随清单顺序漂移。
+
+### 19.4 验证
+
+| 用例 | 期望 | 实测 |
+|---|---|---|
+| CPU / DML 两构建 + ctest | 2/2 | 2/2 / 2/2，无新增 warning |
+| `imageai_core_test`（tests/models） | 三条 ORT 用例全跑 | `tile-up2x ok` / `denoise-gauss3 ok` / `fixed-up2x ok` |
+| 4× 闭环，**不带** `--tile`，`--backend auto` | 自动 224、数字与 §14.3/§18.4 一致 | `tile 200, halo 12` → `padded canvas 224x224`；30.03/0.8244、31.71/0.8654、28.10/0.7928、`−3.60 dB/−0.0726` 逐位不变 |
+| `--tile 216` | halo 4，能跑完 | `halo 4 derived from it`，2 tile(s)，22677 ms |
+| `--tile 300` | 前置报错，不分配 | `plan note: ... tile 300x300 is larger than it; use a tile of at most 224x224` |
+| `--tile 216 --halo 12` | 冲突被报，不被覆盖 | `plan note: ... with a halo of 12 pads to 240x240, which it will not accept` |
+| DML 构建 `--backend auto` + Real-ESRGAN | 仍能报出 224（DirectML 建会话失败后用 CPU 探查） | `fixed : model input is 224x224 baked in ... halo 12 derived from it`，且 `note : ran on cpu: ...` 仍在 |
+| 动态模型（`tile-up2x`, tile 120） | 行为不变，不打印 `fixed` | `plan : tile 120, halo 4`，`tiled == whole, byte exact` |
+
+### 19.5 没做与原因
+
+- **不让插件改 tile**：见 19.2，那会破坏宿主的回填契约。
+- **不在 QueryModels 阶段就上报固定尺寸**：advertise 要给每个模型建一次会话（Real-ESRGAN 67 MB），而清单已经能用；等真正要用这个词时（`RunTile`/`ResolvePlan`）再问，代价只为将要运行的模型付一次。
+- **不改 SDK**：`IvpAiModelInfo` 现有字段足够表达约束，动契约会牵连宿主四个仓库，而宿主当前不接入。

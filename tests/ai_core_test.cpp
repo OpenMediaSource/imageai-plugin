@@ -427,10 +427,12 @@ void TestOrtAcceptance()
         std::printf("skipping ORT acceptance: %s (%s)\n", error.c_str(), dir.c_str());
         return;
     }
-    const ImageAI::ModelSpec* model = registry.FindForOp(IVP_OP_AI_SUPERRES);
+    // Named rather than "first superres model": `tests/models` also carries a
+    // fixed-64x64 export, which cannot serve the 8x8 and 24x18 tiles below.
+    const ImageAI::ModelSpec* model = registry.Find("tile-up2x");
     if (model == nullptr || !model->installed)
     {
-        std::printf("skipping ORT acceptance: no superres model in %s\n", dir.c_str());
+        std::printf("skipping ORT acceptance: no tile-up2x model in %s\n", dir.c_str());
         return;
     }
 
@@ -824,6 +826,134 @@ void TestOrtDenoise()
 #endif
 }
 
+// A weight file whose exporter froze the input size is the normal case for a real
+// super-resolution model (Real-ESRGAN ships as 1x3x224x224 and nothing else), and
+// it turns the manifest's `overlap` into a hint: the padded canvas has to land
+// exactly on the frozen size, so the halo follows from the tile. `fixed-up2x` is
+// deliberately mis-declared (tile 48, overlap 4 -> 56) so this proves the plugin
+// derives 8 from the model, reports a conflict when the caller names a halo, and
+// refuses a tile shape the frozen input cannot have come from.
+void TestFixedShapeHalo()
+{
+#ifdef IMAGEAI_WITH_ORT
+    std::string error;
+    ImageAI::ModelRegistry registry;
+    const std::string dir = ImageAI::ModelsDirectory();
+    if (!registry.LoadFromDirectory(dir, error))
+    {
+        std::printf("skipping fixed-shape halo: %s (%s)\n", error.c_str(), dir.c_str());
+        return;
+    }
+    const ImageAI::ModelSpec* model = registry.Find("fixed-up2x");
+    if (model == nullptr || !model->installed)
+    {
+        std::printf("skipping fixed-shape halo: no fixed-up2x model in %s\n", dir.c_str());
+        return;
+    }
+
+    std::unique_ptr<ImageAI::AiBackend> backend = ImageAI::CreateAiBackend();
+    if ((backend->SupportedBackends() & (1u << IVP_AI_BACKEND_CPU)) == 0)
+    {
+        std::printf("skipping fixed-shape halo: cpu backend unavailable\n");
+        return;
+    }
+
+    // 1. The backend can say what was baked in without running anything.
+    ImageAI::TileRequest probe;
+    probe.backend = IVP_AI_BACKEND_CPU;
+    probe.modelId = model->id;
+    probe.weights = model->weights;
+    int fixedWidth = 0;
+    int fixedHeight = 0;
+    backend->InputSize(probe, fixedWidth, fixedHeight);
+    CHECK(fixedWidth == 64);
+    CHECK(fixedHeight == 64);
+
+    IvpAiConfig config{};
+    config.struct_size = sizeof(IvpAiConfig);
+    config.enabled = 1;
+    config.backend = IVP_AI_BACKEND_CPU;
+    // 0 is "the plugin decides", which is the only value that may be overruled by
+    // the model; the manifest's 4 is what the next check has to beat.
+    config.overlap = 0;
+
+    uint32_t halo = 0;
+    error.clear();
+    CHECK(ImageAI::ResolveHalo(config, *model, *backend, 48, 48, halo, error) ==
+        IVP_STATUS_OK);
+    CHECK(halo == 8);
+
+    // 2. A named halo that misses the frozen size is reported, never overruled.
+    IvpAiConfig named = config;
+    named.overlap = 4;
+    uint32_t ignored = 0;
+    error.clear();
+    CHECK(ImageAI::ResolveHalo(named, *model, *backend, 48, 48, ignored, error) ==
+        IVP_STATUS_INVALID_ARGUMENT);
+    CHECK(error.find("fixed input 64x64") != std::string::npos);
+
+    // 3. A tile shape the frozen input cannot have come from is refused up front.
+    error.clear();
+    CHECK(ImageAI::ResolveHalo(config, *model, *backend, 64, 32, ignored, error) ==
+        IVP_STATUS_INVALID_ARGUMENT);
+    CHECK(error.find("fixed input 64x64") != std::string::npos);
+
+    // 4. And the legal geometry really runs: a nearest 2x through a 48x48 tile
+    // must reproduce the input as 2x2 blocks, which only happens if the derived
+    // halo made the engine see exactly 64x64.
+    const int srcW = 48;
+    const int srcH = 48;
+    const int scale = 2;
+    std::vector<uint8_t> source(static_cast<std::size_t>(srcW) * srcH * 4);
+    for (int y = 0; y < srcH; ++y)
+    {
+        for (int x = 0; x < srcW; ++x)
+        {
+            uint8_t* pixel = source.data() + (static_cast<std::size_t>(y) * srcW + x) * 4;
+            pixel[0] = static_cast<uint8_t>(x * 5 + 1);
+            pixel[1] = static_cast<uint8_t>(y * 5 + 2);
+            pixel[2] = static_cast<uint8_t>((x + y) * 2 + 3);
+            pixel[3] = 255;
+        }
+    }
+    const int outW = srcW * scale;
+    const int outH = srcH * scale;
+    std::vector<uint8_t> tileOutput(static_cast<std::size_t>(outW) * outH * 4, 0);
+    error.clear();
+    CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, config, *model, *backend, source.data(),
+        srcW, srcH, srcW * 4, tileOutput.data(), outW * 4, error) == IVP_STATUS_OK);
+    if (!error.empty())
+        std::printf("fixed-shape halo error: %s\n", error.c_str());
+
+    int mismatches = 0;
+    for (int y = 0; y < outH; ++y)
+    {
+        for (int x = 0; x < outW; ++x)
+        {
+            const uint8_t* expect = source.data() +
+                (static_cast<std::size_t>(y / scale) * srcW + (x / scale)) * 4;
+            const uint8_t* actual = tileOutput.data() +
+                (static_cast<std::size_t>(y) * outW + x) * 4;
+            if (std::memcmp(expect, actual, 3) != 0)
+                ++mismatches;
+        }
+    }
+    CHECK(mismatches == 0);
+
+    // 5. The same tile with the wrong halo fails instead of being coerced: the
+    // caller named that number, so the only honest outcome is an error.
+    error.clear();
+    std::vector<uint8_t> ignoredOutput(tileOutput.size(), 0);
+    CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, named, *model, *backend, source.data(),
+        srcW, srcH, srcW * 4, ignoredOutput.data(), outW * 4, error) ==
+        IVP_STATUS_INVALID_ARGUMENT);
+
+    std::printf("fixed-shape halo: model %s ok\n", model->id.c_str());
+#else
+    std::printf("skipping fixed-shape halo: built without an inference engine\n");
+#endif
+}
+
 } // namespace
 
 int main()
@@ -837,6 +967,7 @@ int main()
     TestPerfSnapshot();
     TestOrtAcceptance();
     TestOrtDenoise();
+    TestFixedShapeHalo();
 
     if (g_failures != 0)
     {

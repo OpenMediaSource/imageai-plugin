@@ -975,21 +975,49 @@ uint32_t OpcodeOf(const std::string& op)
 // The tile and halo a run should use: the caller's choice, else the manifest's,
 // else the plugin's own defaults.
 //
-// `tile` is deliberately *not* clamped to the image: a fixed-shape export needs
-// its exact input every time, including at the borders, and clipping the tile to
-// a small image would break the geometry it demands. Small images are covered by
-// a single padded tile instead.
+// The tile and halo the loop will use. The halo is asked from the plugin rather
+// than read off the manifest, because a fixed-shape export dictates it: the padded
+// canvas has to land exactly on the size that was baked in, and `overlap` in the
+// manifest is only a hint there. `note` carries the plugin's refusal verbatim when
+// the requested tile cannot reach that size at all, so the failure is printed
+// before the run instead of surfacing as a runtime error.
 void ResolvePlan(const Options& options, const ImageAI::ModelSpec& model,
-    const Image& input, int& tile, int& halo)
+    ImageAI::AiBackend& backend, int& tile, int& halo, std::string& note)
 {
-    (void)input;
     tile = options.tile > 0 ? options.tile
         : (model.tileSize > 0 ? static_cast<int>(model.tileSize) : 256);
-    halo = options.halo >= 0 ? options.halo : static_cast<int>(model.overlap);
-    if (halo > tile / 2)
-        halo = tile / 2;
-    if (halo < 0)
-        halo = 0;
+
+    IvpAiConfig config{};
+    config.struct_size = sizeof(IvpAiConfig);
+    config.enabled = 1;
+    config.backend = BackendValue(options.backend);
+    // 0 is "you decide", which is how the plugin is allowed to derive the halo;
+    // an explicit --halo is passed through so a conflict is reported, not hidden.
+    config.overlap = options.halo >= 0 ? options.halo : 0;
+
+    uint32_t resolved = 0;
+    note.clear();
+    if (ImageAI::ResolveHalo(config, model, backend, tile, tile, resolved, note) !=
+        IVP_STATUS_OK)
+    {
+        // Keep the manifest's number so the caller still sees a plan; the run that
+        // follows will fail with the same reason and the note already says why.
+        halo = options.halo >= 0 ? options.halo : static_cast<int>(model.overlap);
+        return;
+    }
+    halo = static_cast<int>(resolved);
+}
+
+// What the model itself says about its input, for the plan line. Zero means the
+// exporter left it dynamic, which is the common case and needs no announcement.
+void ModelInputSize(const Options& options, const ImageAI::ModelSpec& model,
+    ImageAI::AiBackend& backend, int& width, int& height)
+{
+    ImageAI::TileRequest probe;
+    probe.backend = BackendValue(options.backend);
+    probe.modelId = model.id;
+    probe.weights = model.weights;
+    backend.InputSize(probe, width, height);
 }
 
 // How much halo the weight really needs. Zero is a legitimate answer for a model
@@ -1209,7 +1237,8 @@ int main(int argc, char** argv)
                 }
                 int tile = 0;
                 int halo = 0;
-                ResolvePlan(options, local, input, tile, halo);
+                std::string planNote;
+                ResolvePlan(options, local, *backend, tile, halo, planNote);
 
                 IvpAiConfig config{};
                 config.struct_size = sizeof(IvpAiConfig);
@@ -1274,7 +1303,8 @@ int main(int argc, char** argv)
         const int scale = ScaleOf(opcode, *model);
         int tile = 0;
         int halo = 0;
-        ResolvePlan(options, *model, input, tile, halo);
+        std::string planNote;
+        ResolvePlan(options, *model, *backend, tile, halo, planNote);
         // The scan owns the halo, so the manifest's value is only the upper bound
         // it is allowed to search.
         const int maxHalo = std::max<int>(halo, std::min(tile / 2, 16));
@@ -1371,7 +1401,8 @@ int main(int argc, char** argv)
         closedLoop = true;
     }
 
-    ResolvePlan(options, *model, input, tile, halo);
+    std::string planNote;
+    ResolvePlan(options, *model, *backend, tile, halo, planNote);
 
     IvpAiConfig config{};
     config.struct_size = sizeof(IvpAiConfig);
@@ -1393,6 +1424,27 @@ int main(int argc, char** argv)
         tile, halo, options.backend.c_str(),
         options.fp16 ? ", fp16" : "",
         options.sigma > 0.0 ? ", noisy input" : ", clean input");
+    // Announced only when there is something to announce: a dynamic export has no
+    // constraint, and printing "0x0" would look like a failed query. "derived" is
+    // claimed only when the derivation succeeded, because a halo kept from the
+    // manifest is a weaker statement and must not borrow that wording.
+    int fixedWidth = 0;
+    int fixedHeight = 0;
+    ModelInputSize(options, *model, *backend, fixedWidth, fixedHeight);
+    if (fixedWidth > 0 && fixedHeight > 0)
+    {
+        const std::string canvas = std::to_string(tile + halo * 2) + "x" +
+            std::to_string(tile + halo * 2);
+        std::printf("fixed    : model input is %dx%d baked in; %s\n", fixedWidth,
+            fixedHeight,
+            planNote.empty()
+                ? ("padded canvas " + canvas + ", halo " + std::to_string(halo) +
+                    " derived from it").c_str()
+                : ("padded canvas " + canvas + ", halo " + std::to_string(halo) +
+                    " kept from the manifest").c_str());
+    }
+    if (!planNote.empty())
+        std::printf("plan note: %s\n", planNote.c_str());
     if (options.sigma > 0.0)
         std::printf("noise    : sigma %.1f, seed %u\n", options.sigma, options.seed);
 

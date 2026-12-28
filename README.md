@@ -251,6 +251,20 @@ number. Every tile is assembled into a `tile + 2*halo` canvas with replicated
 edges, which is what the plugin's own padding does and what keeps such a weight
 usable.
 
+That canvas is why a frozen export needs no hand-tuned halo: the plugin reads the
+input size out of the session and derives the padding, so `--tile` alone is enough
+and the manifest's `overlap` becomes a hint for dynamic models only.
+
+```text
+plan     : op superres, tile 200, halo 12, backend auto, clean input
+fixed    : model input is 224x224 baked in; padded canvas 224x224, halo 12 derived from it
+```
+
+`--tile 216` gives halo 4, `--tile 224` gives 0, and a tile larger than 224 is
+refused with `tile 300x300 is larger than it; use a tile of at most 224x224`
+before anything is allocated. A halo you name yourself is never overruled: if it
+misses the frozen size, the run fails and says which two numbers disagree.
+
 `tools/check_tile_cross.py` is the independent opinion on the plugin itself: it
 runs one tile through a separate onnxruntime install and compares. A normalisation
 or channel-order mistake still produces a picture that looks like a model output;

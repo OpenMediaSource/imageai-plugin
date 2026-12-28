@@ -15,7 +15,11 @@
 ;              runtime exports and says so in `reason` when it has to trim)
 ;   scale      upscale factor; omit or 0 for a 1:1 model
 ;   tile       recommended tile edge in pixels
-;   overlap    recommended padding per side; must cover the model's receptive field
+;   overlap    recommended padding per side; must cover the model's receptive field.
+;              A hint only when the export froze its input size: the padded canvas
+;              has to land exactly on that size, so the halo is then derived from
+;              `tile` and the model, and this value is ignored (a caller that names
+;              a halo which misses gets an error instead of a silently fixed run)
 ;   vram_mb    the plugin's own estimate at the default tile size
 ;   weights    path relative to this file
 ;   sha256     lowercase hex of the weight file; verified when the manifest loads,

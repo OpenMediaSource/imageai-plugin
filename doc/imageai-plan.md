@@ -701,3 +701,65 @@ acceptance 测试的模型选择从 `FindForOp(SUPERRES)` 改为显式的 `Find(
 - **不让插件改 tile**：见 19.2，那会破坏宿主的回填契约。
 - **不在 QueryModels 阶段就上报固定尺寸**：advertise 要给每个模型建一次会话（Real-ESRGAN 67 MB），而清单已经能用；等真正要用这个词时（`RunTile`/`ResolvePlan`）再问，代价只为将要运行的模型付一次。
 - **不改 SDK**：`IvpAiModelInfo` 现有字段足够表达约束，动契约会牵连宿主四个仓库，而宿主当前不接入。
+
+## 20. 0.2.3 发布包（R）
+
+发版顺序按仓库惯例走：`chore(release): 0.2.3` 只改 `CMakeLists.txt` 的版本行，
+在该提交上打 annotated tag `v0.2.3`。tag 之后 smoke 工具又改了一版（见 20.3），
+tag 被移到包含该修改的 `de19a59`，远端强制更新；Release 尚未发布，所以这次移动
+不影响任何已下载的资产。
+
+### 20.1 两个包
+
+| 包 | 大小 | 运行库 | 构建设置 |
+|---|---|---|---|
+| `imageai-plugin-win-x64-0.2.3.zip` | 4.38 MB | `onnxruntime.dll` + `onnxruntime_providers_shared.dll` | `IMAGEAI_ORT_DIR=third_party/onnxruntime` |
+| `imageai-plugin-win-x64-0.2.3-dml.zip` | 14.18 MB | 上面两个 + DirectML | `IMAGEAI_ORT_DIR=third_party/onnxruntime-dml` |
+
+包内结构一致：`imageai_plugin.dll`、运行库、`COPYING`、`README.md`、
+`models/models.conf.example`、`plugins.conf.example`、`SHA256SUMS.txt`。插件二进制
+两份相同，差别只在随包的运行库；不带权重，`models.conf` 只是示例。
+
+表里的数字来自本机 `build-win-x64*` 的产物，用来核对包内容是否齐全；真正挂到
+Release 上的两个包由 `.github/workflows/release.yml` 在打 tag 时从同一提交重新构建，
+大小会因 MSVC 与 runner 镜像略有出入，以 release 页的实际文件为准。
+
+`imageai_plugin.dll` 在 0.2.2 到 0.2.3 之间新增了 `AiBackend::InputSize` 与
+`ResolveHalo` 的固定尺寸校验，但 opcode、`IvpAiConfig`/`IvpAiModelInfo` 与线协议
+都没动，宿主不需要跟着改。
+
+### 20.2 验证
+
+- 两个构建目录 `cmake --build` 均通过，无新增 warning；`ctest` 各 `2/2 passed`
+  （`imageai_core_test` + `imageai_smoke`）。
+- `imageai_smoke` 对夹具：`tiled result matches the single pass`。
+- `imageai_smoke --models model`：`real-esrgan-x4plus` 走 `224x224` 单遍，17 s，
+  `tiled check skipped`（固定输入模型，见 20.3）。
+- package 目标在两个目录各产出一个 zip，`SHA256SUMS.txt` 覆盖包内全部文件。
+- 上面这些是本机验证；CI 与发版走同一组命令（`ci.yml` 只构建与测试，`release.yml`
+  在 tag 上构建、打包、写 SHA256 并建草稿 release），本机没有跑过 Windows runner
+  上的那两个任务，首次 Actions 结果需要人工看一眼。
+
+### 20.3 smoke 工具改为按模型定尺寸
+
+老实现把 `kScale = 2` 写死，指向 4× 权重时按 `64x48` 申请输出缓冲，插件装不下就
+返回 `status 4`（`OUT_OF_MEMORY`）——一个本身没问题的权重被打成"坏权重"。现在：
+
+- 尺寸来自清单记录：输入 `max(32x24, min_*)`，输出乘模型 `scale`，`overlap = 0`
+  让插件推导 halo，`model_id` 显式钉住，`--model <id>` 可指定记录。
+- 逐字节的分块断言只对动态输入的夹具成立；固定输入模型打印跳过原因，并指向
+  `imageai_core_test`——那里才测插件为该形状推导的 halo。
+- 失败打印状态名（`INVALID_ARGUMENT` 而不是 `1`）和插件自己的 `error_text`。
+
+### 20.4 没做与原因
+
+- **发版不靠开发机**：一开始资产卡住是因为开发机上没有 `gh` CLI、没有
+  `GITHUB_TOKEN`，GitHub 连接器只给读接口（list/get release），没有建 release 与
+  上传资产的能力。做法是把这件事挪进 CI：`release.yml` 在 `v*` tag 上校验版本、
+  构建两个包、写 `SHA256SUMS.txt`、用 `github.token` 建**草稿** release 并挂资产
+  （`contents: write`，只在 `publish` 任务上开）。开发机的两个 zip 只用于核对包内容，
+  不再作为交付物；草稿留给人写 highlights 再点 Publish。
+- **不补 `v0.2.2` 的 Release**：0.2.2 的包从未发布过，补发一个旧版本反而让"最新
+  版本"含糊；0.2.3 覆盖了它之后的全部修改。
+- **不动 README 的 Package 段**：两个包的命名与差别那里已经写清，重复一遍只会多
+  一处会过期的数字。

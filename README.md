@@ -240,6 +240,25 @@ camera blur and compression. What the two extra columns buy is the ability to sa
 so out loud instead of guessing from one number, and `--gt` is the way to measure
 the case the loop cannot model.
 
+Measuring that case needs a real degradation pair. The one kept in the plan is a
+960x960 crop of `ImageViewer/resource/testImage/test_lake.png`, shrunk to 240x240
+three ways - area, area plus light noise and JPEG, and blur plus area plus heavier
+noise and JPEG - then upscaled back by the 4x weight:
+
+```bash
+ffmpeg -i test_lake.png -vf crop=960:960:480:60 -pix_fmt rgb24 hr.ppm
+ffmpeg -i hr.ppm -vf scale=240:240:flags=area lr-area.ppm
+ffmpeg -i hr.ppm -vf scale=240:240:flags=lanczos,noise=alls=8:allf=t+u -q:v 5 lr-light.jpg
+ffmpeg -i hr.ppm -vf gblur=sigma=1.2,scale=240:240:flags=area,noise=alls=12:allf=t+u -q:v 3 lr-hard.jpg
+imageai_compare --in lr-area.ppm --gt hr.ppm --op superres --model real-esrgan-x4plus --backend cpu
+```
+
+Three levels are enough to see the shape of the answer: bicubic falls with the
+degradation (22.88 -> 22.47 -> 21.96 dB) while the weight barely moves
+(20.25 -> 20.29 -> 20.24), so the gap narrows from 2.63 to 1.72 dB and only the
+gradient column turns over on the heaviest level. doc/imageai-plan.md section 21
+has the full tables and the statistics behind them.
+
 MS-SSIM needs five scales; an image below 32 px reports `n/a` rather than a
 number nobody should quote, and small images print how many scales were actually
 used. `--self-test` checks all four metrics without a photograph or a model:

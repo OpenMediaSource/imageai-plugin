@@ -1,7 +1,10 @@
 #include "ai_ops.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <system_error>
 #include <vector>
 
 namespace ImageAI {
@@ -194,6 +197,44 @@ IvpStatus ResolveHalo(const IvpAiConfig& config, const ModelSpec& model,
     return IVP_STATUS_OK;
 }
 
+namespace {
+
+// A weight file the manifest named but the host has not resolved contributes
+// nothing to the estimate, which is the safe direction: an unknown file size must
+// not make the budget look bigger than it is.
+uint64_t WeightBytes(const std::string& path)
+{
+    if (path.empty())
+        return 0;
+    std::error_code failed;
+    const uint64_t bytes = std::filesystem::file_size(path, failed);
+    return failed ? 0 : bytes;
+}
+
+} // namespace
+
+int BudgetedTileLimit(const IvpAiConfig& config, const ModelSpec& model)
+{
+    if (config.max_vram_mb <= 0 || model.vramBytes == 0 || model.tileSize <= 0)
+        return 0;
+    const uint64_t budget =
+        static_cast<uint64_t>(config.max_vram_mb) * 1024ull * 1024ull;
+    const uint64_t weights = WeightBytes(model.weights);
+    if (model.vramBytes <= weights)
+        return 0;  // the estimate says nothing beyond the file itself
+    if (budget <= weights)
+        return 0;  // the weights alone overrun the budget; the backend reports that
+    // `vram_mb` is measured at the declared tile, so the activations are the part
+    // above the weight file and their cost grows with the area.
+    const double available = static_cast<double>(budget - weights);
+    const double activations = static_cast<double>(model.vramBytes - weights);
+    const double ratio = available / activations;
+    if (ratio >= 1.0)
+        return 0;  // the budget already covers the declared tile: nothing to add
+    const double side = std::sqrt(ratio) * static_cast<double>(model.tileSize);
+    return std::max(1, static_cast<int>(side));
+}
+
 IvpStatus RunTile(uint32_t opcode, const IvpAiConfig& config, const ModelSpec& model,
     AiBackend& backend, const uint8_t* input, int width, int height,
     int inputStride, uint8_t* output, int outputStride, std::string& error)
@@ -235,6 +276,25 @@ IvpStatus RunTile(uint32_t opcode, const IvpAiConfig& config, const ModelSpec& m
     // interior size.
     if (!CheckModelGeometry(model, paddedWidth, paddedHeight, error))
         return IVP_STATUS_INVALID_ARGUMENT;
+
+    // The backend only ever sees one tile and cannot tell the host which number
+    // to lower, so a budget that cannot carry this tile is refused here, with the
+    // largest tile that would fit. Manifests that declare no estimate, and
+    // requests that set no budget, both leave this a no-op.
+    const int tileLimit = BudgetedTileLimit(config, model);
+    if (tileLimit > 0 && std::max(paddedWidth, paddedHeight) > tileLimit)
+    {
+        const int interiorLimit = tileLimit - padding * 2;
+        error = "tile " + std::to_string(width) + "x" + std::to_string(height) +
+            " pads to " + std::to_string(paddedWidth) + "x" +
+            std::to_string(paddedHeight) + " and does not fit the " +
+            std::to_string(config.max_vram_mb) + " MB budget this request allows; " +
+            (interiorLimit > 0
+                ? "the largest tile that fits at this halo is " +
+                    std::to_string(interiorLimit) + "x" + std::to_string(interiorLimit)
+                : std::string("even the halo alone exceeds the budget"));
+        return IVP_STATUS_OUT_OF_MEMORY;
+    }
 
     std::vector<uint8_t> paddedInput(
         static_cast<std::size_t>(paddedWidth) * paddedHeight * 4);

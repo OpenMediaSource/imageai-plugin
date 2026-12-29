@@ -954,6 +954,84 @@ void TestFixedShapeHalo()
 #endif
 }
 
+// A budget that is smaller than the model's own estimate must shrink the tile it
+// is willing to run, not just the number of sessions, because a single tile's
+// activations are what actually overruns the card. The manifest's `vram_mb` is
+// measured at the declared `tile`, so the two numbers are the calibration pair and
+// the estimate below is a square-root law between them - no constant is invented.
+void TestBudgetedTile()
+{
+    NearestBackend backend;
+
+    // 512 MB at tile 128 with a 4 KB weight file: the activations are essentially
+    // the whole budget, so a quarter of the budget must allow half the side.
+    ImageAI::ModelRegistry registry;
+    std::string error;
+    CHECK(registry.LoadFromDirectory(MakeFixture(true).u8string(), error));
+    const ImageAI::ModelSpec* fixture = registry.Find("real-esrgan-x4");
+    CHECK(fixture != nullptr);
+    if (fixture == nullptr)
+        return;
+    CHECK(fixture->tileSize == 128);
+    CHECK(fixture->vramBytes == 512ull * 1024ull * 1024ull);
+
+    IvpAiConfig config{};
+    config.struct_size = sizeof(IvpAiConfig);
+    config.enabled = 1;
+    config.max_vram_mb = 0;
+    CHECK(ImageAI::BudgetedTileLimit(config, *fixture) == 0);
+
+    // A budget at or above the declared footprint has nothing to add: the model
+    // asked for its own tile and the session estimate already governs it.
+    config.max_vram_mb = 512;
+    CHECK(ImageAI::BudgetedTileLimit(config, *fixture) == 0);
+    config.max_vram_mb = 4096;
+    CHECK(ImageAI::BudgetedTileLimit(config, *fixture) == 0);
+
+    // A quarter of the budget: 128 * sqrt(128 MB / 512 MB) = 64, less the few
+    // kilobytes the weight file costs.
+    config.max_vram_mb = 128;
+    const int quarter = ImageAI::BudgetedTileLimit(config, *fixture);
+    CHECK(quarter >= 60 && quarter <= 64);
+
+    // A manifest that declares no estimate leaves every request alone: this is what
+    // keeps the shipped fixtures (vram_mb = 0) and real manifest-less trees working.
+    ImageAI::ModelSpec silent = *fixture;
+    silent.vramBytes = 0;
+    config.max_vram_mb = 1;
+    CHECK(ImageAI::BudgetedTileLimit(config, silent) == 0);
+
+    // An unresolved weight path counts as zero bytes rather than as an error: the
+    // host may ask about a model it has not downloaded yet.
+    ImageAI::ModelSpec unresolved = *fixture;
+    unresolved.weights = "no-such-directory/rr.onnx";
+    config.max_vram_mb = 128;
+    CHECK(ImageAI::BudgetedTileLimit(config, unresolved) >= 60);
+
+    // The refusal happens before a buffer is allocated and names the largest tile
+    // that would fit, because a caller has no other way to learn the number. An
+    // 8x8 tile clamps its halo to 3 px, so the padded footprint is 14x14 while a
+    // 4 MB budget sustains only 11x11 (128 * sqrt(4 MB / 512 MB)).
+    config.max_vram_mb = 4;
+    config.scale = 4;
+    config.overlap = 16;
+    std::vector<uint8_t> input(8 * 8 * 4, 90);
+    std::vector<uint8_t> output(8 * 4 * 8 * 4, 0);
+    error.clear();
+    CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, config, *fixture, backend,
+        input.data(), 8, 8, 8 * 4, output.data(), 8 * 4 * 4, error) ==
+        IVP_STATUS_OUT_OF_MEMORY);
+    CHECK(error.find("budget") != std::string::npos);
+    CHECK(error.find("largest tile") != std::string::npos);
+
+    // The same tile under a budget that carries it runs normally: the check must
+    // not be a blanket refusal of small tiles on small cards.
+    config.max_vram_mb = 512;
+    error.clear();
+    CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, config, *fixture, backend,
+        input.data(), 8, 8, 8 * 4, output.data(), 8 * 4 * 4, error) == IVP_STATUS_OK);
+}
+
 } // namespace
 
 int main()
@@ -968,6 +1046,7 @@ int main()
     TestOrtAcceptance();
     TestOrtDenoise();
     TestFixedShapeHalo();
+    TestBudgetedTile();
 
     if (g_failures != 0)
     {

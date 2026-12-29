@@ -857,3 +857,90 @@ DirectML 在这台机器上建不了这个图（§17），所以本节全部是 
   计就得先有真实退化数据集，那是另一件事。
 - **不改清单**：`model/models.conf` 的 `backends`、`tile`、`overlap` 不因本节改变——本
   节测的是质量口径，不是运行参数。
+
+## 22. 显存预算约束 tile 边长（P1 遗留 ③）
+
+`max_vram_mb` 之前只约束「同时保留几个会话」：`BudgetedSessions()` 用「权重文件 × 2」估一格，超了就退化成 1 个会话甚至 0 个。单块激活峰值没有任何人看着——宿主把 tile 从 200 调到 1024，插件照样跑，直到运行时在内部炸掉，报出来的还是引擎自己的话。本轮让预算也管住边长：超了就在分配之前拒绝，并把「多大才装得下」告诉调用方。
+
+### 22.1 换算口径
+
+清单里的 `vram_mb` 原本就定义了量纲：`cmake/models.conf.example` 写的是「the plugin's own estimate at the default tile size」，即**声明 tile 下模型自身的占用**。于是它天然是一对标定点：
+
+| 量 | 含义 |
+|---|---|
+| `vram_mb` | 声明 `tile` 下的整块占用（权重 + 激活） |
+| `vram_mb − 权重文件字节` | 该 tile 的激活成本 |
+| 预算 − 权重文件字节 | 预算留给激活的部分 |
+
+激活随面积走，所以允许边长是开方律：
+
+\[ \text{maxSide} = \left\lfloor \text{tile} \times \sqrt{\dfrac{\text{budget} - \text{weights}}{\text{vram\_mb} - \text{weights}}} \right\rfloor \]
+
+没有任何常数是编出来的：两个数都来自清单，权重字节取自文件系统。返回 `0` 表示「没有意见」，覆盖四种情况：`max_vram_mb ≤ 0`（宿主没给预算）、`vram_mb = 0`（清单没估算，仓库里三个夹具都是这个值）、权重文件解析不到（当成 0 字节，宁可算小不算大）、比值 ≥ 1（预算本来就装得下声明 tile，会话数估计已经在管）。
+
+按 Real-ESRGAN 的实清单（`tile = 200`、`vram_mb = 2048`、权重 67 MB）算出来的边界，纯算术、未经实测：
+
+| 预算 | 允许边长 | 说明 |
+|---|---|---|
+| 2048 MB | 不设限 | 等于声明占用，交给会话数估计 |
+| 1024 MB | 139 | 957/1981 → 0.695 |
+| 512 MB | 94 | 445/1981 → 0.474 |
+| 256 MB | 61 | 189/1981 → 0.309 |
+
+### 22.2 拦截点与错误文本
+
+`RunTile()` 的顺序是「校验 → 算 halo → 几何窗口 → **预算** → 分配」。预算这一步拿到的是**补齐后**的 `paddedWidth/paddedHeight`，因为引擎看到的是补齐后的画布，按调用方的内尺寸算会低估。
+
+放在这里而不是后端里，有两个原因：后端一次只看见一个 tile，它无法告诉宿主「把哪个数调小」；而 §19.2 定的口径是 tile 归宿主所有，插件只报约束、不改 tile——所以这里也是**拒绝 + 报数**，不自动缩块。
+
+错误文本给出能容纳的最大内尺寸（已扣掉 halo），否则调用方拿到 `OUT_OF_MEMORY` 也不知道往哪改：
+
+```text
+tile 512x512 pads to 536x536 and does not fit the 256 MB budget this request allows;
+the largest tile that fits at this halo is 37x37
+```
+
+halo 本身都装不下时改说 `even the halo alone exceeds the budget`，不再给一个负数边长。
+
+### 22.3 工具侧的可见性
+
+`ai_compare` 新增 `--vram MB`，透传到 `config.max_vram_mb`（主流程、`--scan-halo`、`--all-models` 三处请求都带），并在计划段打印一行：
+
+```text
+vram     : 256 MB budget, tile up to 61x61
+```
+
+不给 `--vram` 时这一行不出现，输出与之前逐字节一致——这条是给「同一台机器换预算做对比」用的，不是新的默认噪音。
+
+### 22.4 测试
+
+`tests/ai_core_test.cpp` 新增 `TestBudgetedTile()`（复用既有夹具：`tile = 128`、`vram_mb = 512`、权重 4 KB）：
+
+| 断言 | 含义 |
+|---|---|
+| `max_vram_mb = 0` → `0` | 没预算不表态 |
+| `512` / `4096` → `0` | 预算够声明 tile，不额外加限制 |
+| `128` → 60..64 | 四分之一预算约等于一半边长（128 × √¼ = 64，减去权重字节） |
+| `vram_mb = 0` → `0` | 清单没估算时行为与改动前完全一致（三个夹具与真实无清单树都走这条） |
+| 权重路径不存在 → 仍给 60+ | 未下载的模型也能问出边界，且方向偏保守 |
+| 8×8 tile + 4 MB 预算 → `OUT_OF_MEMORY`，文本含 `budget` 与 `largest tile` | 拒绝发生在分配之前，且报出可容纳边长（halo 钳到 3，补齐 14×14 > 11×11） |
+| 同一 tile + 512 MB 预算 → `OK` | 不是「小卡一律拒绝」 |
+
+### 22.5 验证
+
+| 项 | 期望 | 实测 |
+|---|---|---|
+| `cmake --build build-win-x64 --config Release` | 通过、无新增 warning | 通过，零 warning |
+| `imageai_core_test`（直跑 6 次） | 6/6 退出码 0，`all checks passed` | 6/6 EXIT=0 |
+| `imageai_smoke`（`ctest -R imageai_smoke`） | 通过 | `Passed 0.07 sec` |
+| `ai_compare --self-test` | 12 项断言 ok，退出码 0 | `self-test: PASS (0 failure(s))` |
+
+`ctest` 全量在本机跑到 `Start 1: imageai_core_test` 之后停住不动：同一 exe 用 `cmd` 直跑 6 次都是 `EXIT=0`、输出完整到 `all checks passed`，`taskkill` 又报这些 pid 并不存在——本会话的进程计数是失真的，判定为环境侧（沙箱进程句柄）现象，不是程序挂死，故以直跑结果为准。
+
+### 22.6 没做与原因
+
+- **不自动缩 tile**：§19.2 的边界，tile 是宿主的分块策略（进度、取消粒度、回填矩形都依赖它）。
+- **不在 `QUERY_MODELS` 里上报这个上限**：`QueryModels` 没有 `IvpAiConfig`，没有预算就没有上限可报；要报就得多一个契约字段，而宿主当前不接入。
+- **不动 SDK**：`IvpAiConfig.max_vram_mb` 已经在契约里，本轮只是把它的语义补全。
+- **不改「权重 × 2」的会话数估计**：那是「几个会话同时活着」的粗估，与「单块多大」是两个问题；把两者合成一个公式会让任何一个的调参都影响另一个。
+- **没在真实权重上跑预算扫描**：`model/realesrgan-x4.onnx`（67 MB）不在本工作副本里，表 22.1 的数字是清单算术值；等权重就位再补实测耗时曲线（这属于 ② 那批的验证内容）。

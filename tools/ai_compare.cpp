@@ -14,8 +14,8 @@
 //
 // Usage:
 //   ai_compare --in photo.ppm [--out DIR] [--op denoise|superres|restore]
-//              [--model ID] [--tile N] [--halo N] [--noise SIGMA] [--seed N]
-//              [--backend cpu|dml|auto] [--gt truth.ppm]
+//              [--model ID] [--tile N] [--halo N] [--vram MB] [--noise SIGMA]
+//              [--seed N] [--backend cpu|dml|auto] [--gt truth.ppm]
 //   ai_compare --in photo.ppm --scan-halo [--tile N] [--model ID]
 //   ai_compare --in photo.ppm --all-models [--backend ...]
 //   ai_compare --self-test
@@ -39,6 +39,11 @@
 //
 // --all-models is the same check for every installed model and every op it
 // declares, as one table: the per-model seam guarantee, in one command.
+//
+// --vram MB is the host's budget, and it caps the tile: the manifest's `vram_mb`
+// is the model's estimate at its own `tile`, so the activations scale with area and
+// a smaller budget yields a smaller tile. The plugin refuses a tile above that
+// limit (with the largest that would fit) instead of letting the runtime run out.
 //
 // Quality is reported as four numbers, not one. PSNR and SSIM say "how close to
 // the truth"; MS-SSIM and GMSD say "how much of the structure survived", and
@@ -880,6 +885,7 @@ struct Options
     std::string gt;
     int tile = 0;
     int halo = -1;
+    int vram = 0;
     double sigma = 0.0;
     unsigned int seed = 1;
     bool scanHalo = false;
@@ -916,6 +922,8 @@ bool ParseArgs(int argc, char** argv, Options& options)
             options.tile = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--halo") == 0 && hasNext)
             options.halo = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--vram") == 0 && hasNext)
+            options.vram = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--noise") == 0 && hasNext)
             options.sigma = std::atof(argv[++i]);
         else if (std::strcmp(argv[i], "--seed") == 0 && hasNext)
@@ -1246,6 +1254,7 @@ int main(int argc, char** argv)
                 config.backend = BackendValue(options.backend);
                 config.scale = ops[k] == IVP_OP_AI_SUPERRES ? scale : 0;
                 config.overlap = -1;
+                config.max_vram_mb = options.vram;
 
                 // A fixed-shape export has no whole-image reference; the row still
                 // belongs in the table, marked so nobody reads "n/a" as a pass.
@@ -1315,6 +1324,7 @@ int main(int argc, char** argv)
         config.backend = BackendValue(options.backend);
         config.scale = opcode == IVP_OP_AI_SUPERRES ? scale : 0;
         config.overlap = -1;
+        config.max_vram_mb = options.vram;
 
         std::printf("image    : %s %dx%d\n", options.in.c_str(), clean.width, clean.height);
         std::printf("model    : %s scale=%d tile=%d, searching halo 0..%d\n",
@@ -1412,6 +1422,7 @@ int main(int argc, char** argv)
     config.scale = opcode == IVP_OP_AI_SUPERRES ? scale : 0;
     // The halo below is cut from real pixels, so the plugin must not pad again.
     config.overlap = -1;
+    config.max_vram_mb = options.vram;
 
     std::printf("image    : %s %dx%d\n", options.in.c_str(), clean.width, clean.height);
     std::printf("model    : %s scale=%d tile=%d halo=%d (%s)\n", model->id.c_str(),
@@ -1445,6 +1456,18 @@ int main(int argc, char** argv)
     }
     if (!planNote.empty())
         std::printf("plan note: %s\n", planNote.c_str());
+    // A budget is a constraint the caller had to state, so it is reported the same
+    // way the manifest's own constraints are: as the tile it leaves room for. No
+    // budget means no line, which keeps the familiar output unchanged.
+    if (options.vram > 0)
+    {
+        const int limit = ImageAI::BudgetedTileLimit(config, *model);
+        const std::string allows = limit > 0
+            ? std::to_string(limit) + "x" + std::to_string(limit)
+            : std::string("whatever the model's own estimate fits");
+        std::printf("vram     : %d MB budget, tile up to %s\n", options.vram,
+            allows.c_str());
+    }
     if (options.sigma > 0.0)
         std::printf("noise    : sigma %.1f, seed %u\n", options.sigma, options.seed);
 

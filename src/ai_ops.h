@@ -49,6 +49,14 @@ IvpStatus ResolveHalo(const IvpAiConfig& config, const ModelSpec& model,
 bool CheckModelGeometry(const ModelSpec& model, int width, int height,
     std::string& error);
 
+// The largest square tile side the request's VRAM budget can sustain, or 0 for
+// "no opinion". The manifest's `vram_mb` is the model's own estimate of its
+// footprint at the declared `tile`, so whatever exceeds the weight file is the
+// activation cost of one tile and it scales with area; a budget below that gets
+// turned into a smaller tile. 0 - which is what every manifest with `vram_mb = 0`
+// and every request with `max_vram_mb = 0` produces - leaves behaviour unchanged.
+int BudgetedTileLimit(const IvpAiConfig& config, const ModelSpec& model);
+
 // Pads `input` (RGBA8, `width` x `height`) by the resolved overlap with edge
 // replication, runs one tile on `backend`, crops the padded result and writes
 // `width * scale` x `height * scale` pixels to `output`.

@@ -21,20 +21,38 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Escape hatch: publish an existing tag whose push event did not produce a run
+  # (or re-run a release after a runner-side failure). The tag still has to agree
+  # with CMakeLists.txt, and a tag that already has a release will make
+  # `gh release create` fail rather than overwrite it.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to publish (for example v0.2.3)
+        required: true
+        type: string
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: 4
+  # The tag being published. On a tag push this is the ref itself; on a manual
+  # dispatch it comes from the input. Every job reads this one value so the three
+  # of them cannot disagree about which tag they are building.
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   verify-version:
     name: Tag matches CMakeLists.txt
     runs-on: ubuntu-22.04
     steps:
+      # A manual dispatch starts from a branch; build the tag, not the branch
+      # head, or the version check would compare the tag with unrelated code.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Compare tag with the project version
         run: |
@@ -42,7 +60,7 @@ jobs:
             sed -nE 's/^project\(imageai-plugin[[:space:]]+VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt \
               | head -n1
           )
-          tag="${GITHUB_REF_NAME#v}"
+          tag="${RELEASE_TAG#v}"
           echo "CMakeLists.txt=${version} tag=${tag}"
           if [ -z "${version}" ]; then
             echo "::error::could not read the version from CMakeLists.txt project()"
@@ -71,6 +89,7 @@ jobs:
       - name: Checkout (with submodules)
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag || github.ref_name }}
           submodules: recursive
 
       - name: Verify submodules are initialized
@@ -141,7 +160,7 @@ jobs:
 
       - name: Verify artifacts and checksum
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${RELEASE_TAG#v}"
           expected=(
             "imageai-plugin-win-x64-${version}.zip"
             "imageai-plugin-win-x64-${version}-dml.zip"
@@ -163,9 +182,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
+          gh release create "${RELEASE_TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "imageai-plugin ${GITHUB_REF_NAME}" \
+            --title "imageai-plugin ${RELEASE_TAG}" \
             --notes "AI 图像插件（超分 / 修复 / 去噪），进程外加载，供 ImageViewer 及其宿主使用。两包插件二进制相同，差别是随包的推理运行库：\`imageai-plugin-win-x64-<version>.zip\` 带 CPU 版 ONNX Runtime，可在任何机器上跑；\`-dml.zip\` 额外带 DirectML，能用 GPU 的机器上更快，没有可用 GPU 时会回落 CPU 并说明原因。包内不含模型权重，权重由清单 \`models/models.conf\` 指向，见仓库 README。" \
             --generate-notes \
             --draft \

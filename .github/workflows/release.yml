@@ -189,3 +189,35 @@ jobs:
             --generate-notes \
             --draft \
             dist/*.zip dist/SHA256SUMS.txt
+
+  # A failed publish is otherwise invisible outside the Actions tab: the API this
+  # repository is driven through can read issues but not workflow runs, so "the
+  # run failed" and "no run was created" look identical from there. Reporting a
+  # failure as an issue makes the first case observable and leaves only the second
+  # one silent. One issue per tag; later failures on the same tag comment instead
+  # of opening a second one.
+  notify-failure:
+    name: Report a failed release run
+    needs: [verify-version, windows-package, publish]
+    if: failure()
+    runs-on: ubuntu-22.04
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULTS: verify=${{ needs.verify-version.result }} package=${{ needs.windows-package.result }} publish=${{ needs.publish.result }}
+        run: |
+          title="Release ${RELEASE_TAG} failed"
+          body="The release run for ${RELEASE_TAG} failed: ${RUN_URL} (${RESULTS})"
+          existing=$(
+            gh issue list --repo "${GITHUB_REPOSITORY}" --state open \
+              --search "in:title \"${title}\"" --json number --jq '.[0].number // empty'
+          )
+          if [ -n "${existing}" ]; then
+            gh issue comment "${existing}" --repo "${GITHUB_REPOSITORY}" --body "${body}"
+          else
+            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${title}" --body "${body}"
+          fi

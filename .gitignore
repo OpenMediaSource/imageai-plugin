@@ -9,9 +9,11 @@ dist/
 
 # local test material
 models/
-# downloaded weights: repo-root model/, sibling of src/. The reference weight is
-# vendored so a checkout runs without a manual download; anything else dropped in
-# there stays local.
+# Downloaded weights: repo-root model/, sibling of src/. Policy (doc §24): only ONE
+# reference weight is vendored, so a checkout runs without a manual download. Every
+# other weight - including anything above ~32 MB - is published as a release asset
+# (workflow weights.yml) and fetched by tools/fetch_models.ps1 from the manifest's
+# `url`; git would keep the blob in history forever otherwise.
 /model/*
 !/model/models.conf
 !/model/realesrgan-x4.onnx

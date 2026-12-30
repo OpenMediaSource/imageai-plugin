@@ -20,6 +20,13 @@
 # release assets. Whichever it is, the hash below is what decides whether the file
 # is accepted.
 #
+# A big weight does not live in the repository: it is published as a release asset
+# and the manifest points at that asset. When the url ends in `.zip` the archive is
+# unpacked instead of being saved as the weight: the entry named like `weights` goes
+# to its place, and any `LICENSE*` next to it is dropped beside the weights. The
+# sha256 in the manifest is still the hash of the *weight*, never of the archive, so
+# the same pin means the same file however it arrived.
+#
 # `url` is ignored by the plugin itself (unknown keys are), so one manifest still
 # serves both sides.
 
@@ -73,6 +80,37 @@ function Resolve-Target([string]$models, [string]$weights)
     return Join-Path $models $weights
 }
 
+# A release asset holds the weight plus the licence text that has to travel with it.
+# The manifest still names the file it must end up as, so the archive is unpacked into
+# a scratch directory, exactly one entry of that name is moved into place, and any
+# licence text is copied beside it - releasing the weights from the repository does
+# not release anyone from shipping the licence with them.
+function Expand-WeightAsset([string]$archive, [string]$target, [string]$parent)
+{
+    $stage = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString("N"))
+    try
+    {
+        Expand-Archive -LiteralPath $archive -DestinationPath $stage -Force
+        $wanted = Split-Path -Leaf $target
+        $found = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object { $_.Name -eq $wanted })
+        if ($found.Count -ne 1)
+        {
+            throw "the archive should hold exactly one $wanted, found $($found.Count)"
+        }
+        Move-Item -LiteralPath $found[0].FullName -Destination $target -Force
+        foreach ($licence in @(Get-ChildItem -LiteralPath $stage -Recurse -File |
+                    Where-Object { $_.Name -match '(?i)^licen[cs]e' }))
+        {
+            Copy-Item -LiteralPath $licence.FullName -Destination $parent -Force
+            Write-Host "  licence: $($licence.Name)"
+        }
+    }
+    finally
+    {
+        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $fetched = 0
 $skipped = 0
 $failed = 0
@@ -116,17 +154,32 @@ foreach ($id in $sections.Keys)
 
     try
     {
+        $isArchive = $url -match '(?i)\.zip$'
+        $download = if ($isArchive)
+        {
+            Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString("N") + ".zip")
+        }
+        else
+        {
+            $target
+        }
         if ($url -match '^(?i)https?://')
         {
             Write-Host "[$id] downloading $url"
-            Invoke-WebRequest -Uri $url -OutFile $target -TimeoutSec 1800
+            Invoke-WebRequest -Uri $url -OutFile $download -TimeoutSec 1800
         }
         else
         {
             $source = if ([IO.Path]::IsPathRooted($url)) { $url } else { Join-Path (Split-Path -Parent $confPath) $url }
             if (-not (Test-Path -LiteralPath $source)) { throw "no such source $source" }
             Write-Host "[$id] copying $source"
-            Copy-Item -LiteralPath $source -Destination $target -Force
+            Copy-Item -LiteralPath $source -Destination $download -Force
+        }
+        if ($isArchive)
+        {
+            Write-Host "[$id] unpacking $(Split-Path -Leaf $download)"
+            Expand-WeightAsset -archive $download -target $target -parent $parent
+            Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue
         }
 
         if ($expected.Length -gt 0)

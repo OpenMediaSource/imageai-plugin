@@ -1,0 +1,176 @@
+# Tag-triggered weight publishing: pack each weight from the manifest into an
+# archive and attach it to a GitHub Release, so the repository does not carry the
+# binaries.
+#
+# Why this exists at all: git keeps every blob forever, so a 50 MB weight committed
+# once costs every clone from then on, and GitHub refuses a single file of 100 MB
+# outright. A weight therefore lives as a release asset, and the manifest's `url`
+# points at it; `tools/fetch_models.ps1` downloads the archive, unpacks the entry the
+# manifest names, drops the licence text beside it, and only then compares the
+# sha256 - so the pin is the weight's hash however it arrived.
+#
+# Flow this workflow enforces:
+#   1. the weight is listed below with its exact size and sha256, taken from the run
+#      that measured it (doc/imageai-plan.md records where each number came from),
+#   2. tag that manifest state "weights-v<N>" and push the tag,
+#   3. the download is verified before it is packed, so a source that started
+#      serving something else fails the run instead of publishing it.
+#
+# One tag per revision of the *set* of weights, not per plugin version: the plugin
+# release ships code, this one ships weights, and a new weight does not force a new
+# plugin build.
+name: Weights
+
+on:
+  push:
+    tags: ["weights-v*"]
+  # Publishing a tag whose push event did not produce a run, or repacking after a
+  # runner-side failure. A tag that already has a release makes `gh release create`
+  # fail rather than overwrite assets somebody may already be pointing at.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing weights tag to publish (for example weights-v1)
+        required: true
+        type: string
+
+concurrency:
+  group: weights-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  WEIGHTS_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  pack:
+    name: Pack ${{ matrix.id }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Swin2SR classical SR x2: dynamic axes on both ends, exported by Xenova
+          # from caidas/swin2SR-classical-sr-x2-64, Apache-2.0. 51.9 MiB, so it does
+          # not belong in the repository.
+          - id: swin2sr-x2
+            version: 1.0.0
+            file: swin2sr-x2.onnx
+            bytes: "54428699"
+            sha256: 6dde3fe2440543ccae7c40d175609f83c18aeaa3d8456745c4329ef97ae744bd
+            url: https://modelscope.cn/models/Xenova/swin2SR-classical-sr-x2-64/resolve/master/onnx/model.onnx
+            license: https://www.apache.org/licenses/LICENSE-2.0.txt
+    steps:
+      - name: Download the weight
+        run: |
+          curl -fL --retry 3 --retry-delay 5 -o "${{ matrix.file }}" "${{ matrix.url }}"
+
+      - name: Verify size and sha256
+        run: |
+          set -eu
+          expected_bytes="${{ matrix.bytes }}"
+          expected_sha="${{ matrix.sha256 }}"
+          actual_bytes=$(stat -c%s "${{ matrix.file }}")
+          actual_sha=$(sha256sum "${{ matrix.file }}" | cut -d' ' -f1)
+          echo "bytes=$actual_bytes sha256=$actual_sha"
+          if [ "$actual_bytes" != "$expected_bytes" ]; then
+            echo "::error::${{ matrix.file }} is ${actual_bytes} bytes, the manifest says ${expected_bytes}"
+            exit 1
+          fi
+          if [ "$actual_sha" != "$expected_sha" ]; then
+            echo "::error::${{ matrix.file }} has sha256 ${actual_sha}, the manifest says ${expected_sha}"
+            exit 1
+          fi
+
+      # The licence travels with the weight: the archive is what a user ends up with,
+      # and nothing else tells them the terms.
+      - name: Fetch the licence text
+        run: curl -fL --retry 3 --retry-delay 5 -o LICENSE.txt "${{ matrix.license }}"
+
+      - name: Pack
+        run: |
+          set -eu
+          asset="weights-${{ matrix.id }}-${{ matrix.version }}.zip"
+          zip -9 "$asset" "${{ matrix.file }}" LICENSE.txt
+          sha256sum "$asset" > "$asset.sha256"
+          cat "$asset.sha256"
+          ls -l "$asset"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: weights-${{ matrix.id }}
+          path: |
+            weights-${{ matrix.id }}-${{ matrix.version }}.zip
+            weights-${{ matrix.id }}-${{ matrix.version }}.zip.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish the weight assets
+    needs: pack
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify the assets
+        run: |
+          set -eu
+          expected=(
+            "weights-swin2sr-x2-1.0.0.zip"
+          )
+          for file in "${expected[@]}"; do
+            if [ ! -f "dist/${file}" ]; then
+              echo "::error::missing weight asset: ${file}"
+              ls -l dist
+              exit 1
+            fi
+          done
+          cd dist
+          sha256sum "${expected[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      # Draft on purpose, same reason as the plugin release: the maintainer reads the
+      # notes (which weight, which hash, where it came from) before publishing.
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${WEIGHTS_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "imageai-plugin weights ${WEIGHTS_TAG}" \
+            --notes "模型权重（不属于插件代码，故不在仓库里）。每个 zip 内含权重文件与其许可正文；清单 \`models.conf\` 的 \`url\` 指向本页资产、\`sha256\` 是**权重文件**的哈希（不是 zip 的）。官方拉取方式：\`pwsh tools/fetch_models.ps1\`。" \
+            --generate-notes \
+            --draft \
+            dist/*.zip dist/*.sha256 dist/SHA256SUMS.txt
+
+  # Same reasoning as the plugin release: this repository is driven through an API
+  # that can read issues but not workflow runs, so a failure has to be visible as an
+  # issue or it looks like "no run was created".
+  notify-failure:
+    name: Report a failed weights run
+    needs: [pack, publish]
+    if: failure()
+    runs-on: ubuntu-22.04
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULTS: pack=${{ needs.pack.result }} publish=${{ needs.publish.result }}
+        run: |
+          title="Weights ${WEIGHTS_TAG} failed"
+          body="The weights run for ${WEIGHTS_TAG} failed: ${RUN_URL} (${RESULTS})"
+          existing=$(
+            gh issue list --repo "${GITHUB_REPOSITORY}" --state open \
+              --search "in:title \"${title}\"" --json number --jq '.[0].number // empty'
+          )
+          if [ -n "${existing}" ]; then
+            gh issue comment "${existing}" --repo "${GITHUB_REPOSITORY}" --body "${body}"
+          else
+            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${title}" --body "${body}"
+          fi

@@ -1125,7 +1125,7 @@ Input shape:{1,180,10816}, requested shape:{1,180,99,99}
 
 - matrix 里每个权重写死 `bytes` 与 `sha256`，**下载后先核这两项再打包**，源站换了内容就让运行失败，而不是把别的东西发出去；
 - 包里是「权重 + 许可正文」（`LICENSE.txt` 从各自许可地址取），因为拿到包的人只会看到这个包；
-- 资产名为 `weights-<id>-<version>.zip`，同时产出 `.zip.sha256` 与 `SHA256SUMS.txt`，`gh release create --draft` 建草稿；
+- 资产名为 `weights-<id>-<version>.zip`，同时产出 `.zip.sha256` 与 `SHA256SUMS.txt`；release **直接发布而不是草稿**——草稿的资产对无 token 的请求一律 404，而仓库里的清单正指着它；
 - 失败开 issue（和插件 release 同一个理由：这个仓库的写入通道能读 issue、读不到 workflow run）。
 
 **消费侧** `tools/fetch_models.ps1` 新增压缩包分支：`url` 以 `.zip` 结尾时下载到临时文件、解到暂存目录、把与清单 `weights` 同名的那个条目移到目标位置、`LICENSE*` 复制到旁边，**然后才比对 `sha256`**。所以 `sha256` 永远是**权重文件**的哈希，不是 zip 的——同一个 pin 换通道也成立。
@@ -1142,7 +1142,9 @@ url = https://github.com/OpenMediaSource/imageai-plugin/releases/download/weight
 
 已验证（本机）：本地 zip 资产经 `fetch_models.ps1` 解包、落位、附带 `LICENSE.txt`，`54428699 bytes, sha256 verified`；第二次运行 `present and verified, skipping`。`weights.yml` 用 `yaml.safe_load` 解析通过，jobs 为 `pack/publish/notify-failure`，matrix 只有 `swin2sr-x2`。
 
-未验证（阻塞点）：`publish` 要真的发出资产，而 `v0.2.3` 的 GitHub Release 至今 404（判为 Actions 被禁或额度问题）。也就是说 **B 通道的代码已就位，但资产页还不存在**：在 release 能出资产之前，`weights-v1` 的 URL 是 404，拉取会失败而不是拿到错文件（这是可接受的失败方向）。
+**关于 `v0.2.3` 的 404**：它其实存在，但是**草稿**（`list_releases` 返回 `draft: true`，`html_url` 是 `untagged-…`）。草稿 release 的资产地址对外 404，这才是下载失败的原因，不是 Actions 没跑——那一次它确实跑到了建草稿这一步。教训直接写进了 `weights.yml`：权重 release 不能是草稿。
+
+未验证（阻塞点）：私有仓库读不到 Actions 运行记录（匿名 API 404，连接器只有 issue/release 读接口）。推 `weights-v1` 后 10 分钟既没有 release 对象、也没有 `notify-failure` 开的 issue，因此只剩两种可能：Actions 被禁用/私有仓库额度耗尽，或 workflow 在解析阶段被拒。**B 通道的代码就位，但资产页还不存在**——此时 `weights-v1` 的 URL 是 404，拉取失败而不是拿到错文件。
 
 ### 24.5 换权重的规矩
 

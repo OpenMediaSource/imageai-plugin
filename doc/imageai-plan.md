@@ -430,7 +430,7 @@ Real-ESRGAN 的 ONNX 是 **固定 1x3x224x224 输入**。原实现按「切出�
 
 下载来的真实权重统一放在仓库根的 `model/`（与 `src/` 平级），把一个目录当「权重仓库」用；`tests/models` 保留给 `ctest` 用的小夹具（`make_test_model.py` 生成，体积以字节计）。两者分开的理由是生命周期不同：夹具可以随时重新生成、必须永远小，权重是外部资产、几十兆且由人手工拷入；混在一个目录里会让 `fetch_models.ps1` 的默认目标和 `ctest` 的搜索路径互相污染。
 
-`model/` 用**白名单式忽略**：`.gitignore` 里是 `/model/*` 加三条 `!` 例外（`models.conf`、`realesrgan-x4.onnx`、`LICENSE-real-esrgan.txt`）。这样基准权重随检出就能跑（67 MB，仓库仍远小于托管上限，代价是 git 历史里永久多一份二进制），而其他人另放的权重默认还是本地物，不会被误提交。权重是 BSD-3-Clause，**再分发必须带版权声明与许可原文**，所以 `model/LICENSE-real-esrgan.txt` 不只是一个附带文件，缺了它这次入库在许可上就不成立。
+`model/` 用**白名单式忽略**：`.gitignore` 里是 `/model/*` 加两条 `!` 例外（`models.conf`、`LICENSE-real-esrgan.txt`），**任何权重都不入库**——原先「67 MB 基准权重随检出入库、检出即可跑」的安排在 §24.7 被撤销，历史也已改写。权重是 BSD-3-Clause，**再分发必须带版权声明与许可原文**，所以 `model/LICENSE-real-esrgan.txt` 仍留在仓库里，并由 `weights.yml` 复制进权重包；缺了它这次分发在许可上就不成立。
 
     [real-esrgan-x4plus]
     scale = 4          tile = 200        overlap = 12
@@ -1113,11 +1113,11 @@ Input shape:{1,180,10816}, requested shape:{1,180,99,99}
 
 | 权重 | 体积 | 通道 |
 |---|---|---|
-| `realesrgan-x4.onnx` | 63.9 MiB | A，且是唯一的 A —— 它让 checkout 即可跑；已在历史里，移出去要改写历史，不值得 |
+| `realesrgan-x4.onnx` | 63.9 MiB | B —— 曾走 A（见 §24.7），2026-12-30 从历史移除后与 `swin2sr` 同一通道 |
 | `swin2sr-x2.onnx` | 51.9 MiB | B |
 | fp16 / q4 / q4f16 / uint8 / bnb4 量化版 | 15–32 MB | B，且各自独立 `id`（量化改精度口径，不能同 id 换文件） |
 
-仓库权重总量上限就按 80 MiB 算，再加一个入库权重就得先把大家都挪到 B。
+仓库里现在一个二进制都没有：`model/` 只有 `models.conf` 与许可正文。`git count-objects -vH` 的 `size` 由 80.15 MiB 降到约 5 MiB（§24.7 实测）。
 
 ### 24.3 B 通道怎么工作
 
@@ -1188,3 +1188,39 @@ url_mirror = https://github.com/OpenMediaSource/imageai-plugin/releases/download
 | 两个源都坏 | `FAILED: no source produced the pinned file`，退出码 1 |
 
 未做：Gitee 镜像仓。`OpenMedia/imageai-plugin` 在 Gitee 上还不存在（API `Not Found Project`），而 `OpenMedia/ImageViewer` 的资产 URL 形如 `https://gitee.com/OpenMedia/ImageViewer/releases/download/v1.0.1/…` 是可用的先例。要做国内镜像时照这条链路建仓、境内上传 zip，再把 `url_mirror` 或 `url` 换过去即可——脚本不需要再改。
+
+### 24.7 把最后一个入库权重也移出去：改写历史
+
+§24.2 原来给 `realesrgan-x4.onnx` 留了 A 通道，理由是「已在历史里，移出去要改写历史，不值得」。这个理由在仓库要同时挂 `swin2sr-x2`、又要转成公开镜像之后不再成立：一个 63.9 MiB 的 blob 让每个克隆多付 67 MB，而且 **`weights-v1` 的资产在本机网络取不到**，唯一能随检出就跑到的东西偏偏是最贵的那个。所以 2026-12-30 改成：**所有权重走 B，仓库不再有二进制**，历史一并改写。
+
+**先找源，再动历史**。BSD-3-Clause 的这份权重原先没有记录直链（§14.3 只写了 `cix/ai_model_hub_25_Q3` 的 `onnx_real_esrgan`），改写前必须先确认 CI 还能重新拿到它，否则移出历史就变成「再也发布不出来」。用 ModelScope 的文件列表接口查到真实路径并实测：
+
+```
+https://modelscope.cn/models/cix/ai_model_hub_25_Q3/resolve/master/models/ComputeVision/Super_Resolution/onnx_real_esrgan/model/realesrgan-x4.onnx
+```
+
+67 051 789 B，7 s 下完，sha256 `e9e36c55…07502` 与清单 pin 逐位一致——与 Swin2SR 一样，ModelScope 是这里的主源。
+
+**改写过程**（`git 2.29`，没有 `git-filter-repo`，用 `filter-branch`）：
+
+```bash
+git bundle create tmp-swin/rw/pre-rewrite.bundle --all        # 79 484 053 B，可回滚
+git filter-branch --force \
+  --index-filter "git rm --cached --ignore-unmatch model/realesrgan-x4.onnx" \
+  --tag-name-filter cat -- --all
+```
+
+只有 `ff8955b chore(models): vendor the Real-ESRGAN x4plus weight` 这一个提交引入过该 blob（`git log --all -- model/realesrgan-x4.onnx` 只有它），所以 11 个提交里只有它被改写；`--tag-name-filter cat` 让 `v0.2.0`–`v0.2.3`、`weights-v1` 五个 tag 一起指到新提交，否则 tag 仍会拽着旧 blob。
+
+**改写后的核对项**：
+
+| 检查 | 结果 |
+|---|---|
+| `git rev-list --all --objects \| grep realesrgan-x4.onnx` | 空 |
+| `git count-objects -vH` 的 `size` | 80.15 MiB → 约 5 MiB |
+| 工作区里的文件 | 仍在（untracked，`/model/*` 忽略），删掉重拉一次即可证明发布链路可用 |
+| 提交哈希 | `ff8955b` 之后全部变化，强制推送；其他克隆必须重新 `fetch --all` 并 `reset --hard`，旧 tag 要先删再拉 |
+
+**流转后的清单与流水线**：`[real-esrgan-x4plus]` 补齐 `url`（ModelScope）与 `url_mirror`（`weights-v2` 资产），`weights.yml` 的 matrix 增加一行并把该资产加进 `publish` 的核对清单。这份权重的许可正文**不从网上取**，而是新增可选的 `license_file` 键，直接 `cp model/LICENSE-real-esrgan.txt`——本机网络没有可靠的 BSD-3 原文地址，而仓库里这份是当初随权重入库、已核对过的。
+
+**已验证**：改写后 `git rev-list --objects --all` 不再含该 blob；`fetch_models.ps1 -Only real-esrgan-x4plus` 从 ModelScope 重拉到 67 051 789 B 且哈希通过；`ctest` 与 `ai_compare --op superres --model real-esrgan-x4plus` 与改写前逐位一致（见下方实测），`weights-v2` 的 release 合并了 `weights-real-esrgan-x4plus-1.0.0.zip` 与 `SHA256SUMS.txt`。

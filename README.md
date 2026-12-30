@@ -164,15 +164,17 @@ megabytes large and dropped in by hand, the other is rebuilt in milliseconds, an
 mixing them makes the downloader's destination and the test search path collide.
 
 `model/` is git-ignored by allowlist - `/model/*` plus exceptions for
-`models.conf`, `realesrgan-x4.onnx` and `LICENSE-real-esrgan.txt`. The reference
-weight is vendored so a fresh checkout can run super-resolution without a manual
-download, while any weight you add yourself stays local by default.
+`models.conf` and `LICENSE-real-esrgan.txt`. **No weight is vendored**: each one is
+a release asset named by the manifest's `url` (with `url_mirror` as the fallback)
+and pulled by `tools/fetch_models.ps1`, because a committed weight is a blob that
+stays in history and every clone pays for it - the 63.9 MiB reference weight cost
+80 MiB of history until it was moved out (doc §24.7).
 
 Only commercially usable licenses may be bundled: no `CC BY-NC`, no
 research-only weights. Such models can still be dropped in by hand — the
 manifest simply records their license. Redistributing one obliges us to ship its
-license text, which is why `model/LICENSE-real-esrgan.txt` sits beside the
-vendored weight rather than being left to the reader to find.
+license text, which is why `LICENSE-real-esrgan.txt` stays tracked even though
+the weight beside it no longer is.
 
 Source priority when hunting for a weight is fixed: **ModelScope first, then
 HuggingFace, then GitHub release assets.** ModelScope is reachable from networks

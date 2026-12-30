@@ -1355,8 +1355,9 @@ int main(int argc, char** argv)
     {
         std::printf("image    : %s %dx%d\n", options.in.c_str(), clean.width, clean.height);
         std::printf("backends : 0x%x (requested %s)\n", backends, options.backend.c_str());
-        std::printf("%-24s %-9s %5s %6s %5s %5s %8s %8s %s\n", "model", "op", "scale",
-            "tile", "halo", "tiles", "whole_ms", "tile_ms", "tiling");
+        std::printf("%-24s %-9s %5s %6s %5s %5s %8s %8s %6s %8s %s\n", "model", "op",
+            "scale", "tile", "halo", "tiles", "whole_ms", "tile_ms", "worst", "mean",
+            "tiling");
         int failures = 0;
         int rows = 0;
         for (const ImageAI::ModelSpec& model : registry.All())
@@ -1411,16 +1412,38 @@ int main(int argc, char** argv)
                     ++failures;
                     continue;
                 }
-                const Counts counts = haveWhole ? ComparePixels(whole, tiled) : Counts{};
-                std::printf("%-24s %-9s %5d %6d %5d %5d %8.2f %8.2f %s\n",
+                const Counts counts = haveWhole
+                    ? (options.inset > 0 ? CompareInterior(whole, tiled, options.inset)
+                                         : ComparePixels(whole, tiled))
+                    : Counts{};
+                // The magnitude is in the table for the same reason it exists in the
+                // single-model run: "differs" alone cannot separate an 8-bit rounding
+                // difference from a torn seam, and this table is the one people read
+                // when deciding whether anything shipped badly.
+                const std::string worst = haveWhole ? std::to_string(counts.worstStep)
+                                                    : std::string("-");
+                std::string mean = "-";
+                if (haveWhole)
+                {
+                    char text[16];
+                    std::snprintf(text, sizeof(text), "%.3f", counts.meanStep);
+                    mean = text;
+                }
+                std::string tiling = "n/a (fixed shape)";
+                if (haveWhole)
+                    tiling = counts.bytes == 0 ? "exact"
+                        : (options.maxStep >= 0 && counts.worstStep <= options.maxStep
+                                  ? "within --max-step"
+                                  : "differs");
+                std::printf("%-24s %-9s %5d %6d %5d %5d %8.2f %8.2f %6s %8s %s\n",
                     local.id.c_str(), names[k], scale, tile, halo, tiles, wholeMs,
-                    tiles > 0 ? tileMs / tiles : 0.0,
-                    haveWhole ? (counts.bytes == 0 ? "exact" : "differs")
-                              : "n/a (fixed shape)");
+                    tiles > 0 ? tileMs / tiles : 0.0, worst.c_str(), mean.c_str(),
+                    tiling.c_str());
                 if (!budgetNote.empty())
                     std::printf("  budget   : %s\n", budgetNote.c_str());
                 ++rows;
-                if (counts.bytes != 0)
+                if (counts.bytes != 0 &&
+                    !(options.maxStep >= 0 && counts.worstStep <= options.maxStep))
                     ++failures;
             }
         }

@@ -1168,6 +1168,10 @@ url = https://github.com/OpenMediaSource/imageai-plugin/releases/download/weight
 - 旧资产不删：历史清单里的 `url` 还指着它；
 - 新权重的 `tile / overlap / align / vram_mb` 必须来自实测（§22、§23 的口径），不允许先写估计值再「跑通了再说」；
 - 可选键 `receptive = global` 只给 `imageai_smoke` 看，插件不认识也不该认识（不进 `IvpAiModelInfo`）：它决定分块断言走逐字节还是容差（§23.6）。局部感受野的模型**不要**写这个键，否则接缝问题会被容差盖掉。
+- 1:1（`scale = 0`）权重没有「逐字节相同」这条退路，所以它的两个数要一起标，而且都用工具、不抄别人的：
+  - `vram_mb` 仍按 §24.8 只跑 tiled 测峰值（整图那一遍当参考，不当预算依据）；
+  - 接缝用 `ai_compare --inset <halo>` 报 `worst` / `mean`，因为整图与分块的差异在 1:1 下永远非零，不带 `--inset` 时单块覆盖整图会把 padding 当成接缝（§24.14）；
+  - **不要在权重之间传 `vram_mb` 或 `tile`**：`scunet-psnr` 的 1024 / 128 / 32 是这台 CPU、这个 Swin-Conv 主干、这个 64 网格上的实测值，对下一个 1:1 权重既可能过紧也可能白留（§24.10、§24.13）。
 
 ### 24.6 主源与镜像：`url` 顺序回退
 
@@ -1398,3 +1402,21 @@ GitHub 的 release 没有 archive 标志。归档的实际含义只有两条：*
 `--inset` 不是锦上添花，是纠错工具：单块覆盖整图时（128x128 输入、tile 128、canvas 192）`ai_compare` 报 `worst 19 step`，那不是接缝而是 padding——整图里只有一块，一条接缝都没有。带上 `--inset 32` 之后同一张图的内部差才可比。
 
 **为什么没有加 128x128 的 ctest**（原计划项）：量完发现它测的是 padding 不是接缝（worst 19、mean 1.002，且只有一块），而 SCUNet 的 tile/halo 被 64 网格锁死（见 §24.10 末），没有第二个合法组合可以拿来做「坏 halo 应当失败」的反证——那样加出来的是一个不会失败的固定数字断言，只能证明代码没坏，不能证明接缝是好的。真要有门，得是 320 或 512 的图（每个 tile 的画布都落在图内，内部才有干净接缝），512 那一遍要 35 s 且需要 786 KB 的 PPM 进仓库、还要 91 MB 权重在场（CI 里没有），成本与收益不成比例。所以接缝这条证据留在 §24.10 的记录值上，`--max-step` 留给将来真的要门的时候用。
+
+`--all-models` 的汇总表也跟上了同一条口径（同日补）：列从 `… whole_ms tile_ms tiling` 变成 `… whole_ms tile_ms worst mean tiling`，`worst`/`mean` 在整图不可用时打印 `-`（固定形状的 Real-ESRGAN 那一行），`tiling` 列按 `--inset` / `--max-step` 给结论（`exact` / `within --max-step` / `differs`），失败计数同样只算超出容差的行。192x192 实测：
+
+```text
+model                    op        scale   tile  halo tiles whole_ms  tile_ms  worst     mean tiling
+real-esrgan-x4plus       superres      4    200    12     1     0.01 11888.06      -        - n/a (fixed shape)
+swin2sr-x2               superres      2    128     8     4 18976.65  9952.98      8    0.127 within --max-step
+scunet-psnr              denoise       1    128    32     4  1782.71  1702.48     12    0.487 within --max-step
+summary  : 3 row(s), 0 failure(s)
+```
+
+这张表的价值在于「一张表看全部接缝」现在带幅度：`8` 和 `12` 是可比的数，而原来的 `differs` 只能说明「不逐字节相同」——对任何一个 1:1 权重都成立，等于没说。
+
+**第一次运行失败了两次，原因各不相同**（2026-12-30）：第一次传入 `v0.2.3`，那是已被删掉的草稿，0 条命中——工作流按设计拒绝，没有毛病，只是没告诉人「有哪些 tag 可用」；第二次命中了 `weights-v1`，却倒在第二步，而 release 的 `name`/`body` 事后查还是原样（`updated_at` 没动），说明 PATCH 根本没发出去。
+
+真正的原因是没有 checkout：这个 job 从不取仓库，工作区里没有 git remote，而 `gh release edit <tag>` 需要自己推断仓库，于是它在发请求之前就失败了。同一个文件第一步里的 `gh api "repos/${GITHUB_REPOSITORY}/..."` 因为写死了完整路径，反倒一直正常——这也解释了为什么 cleanup-draft-release 那条通道从没出过这个问题。日志要 token 才读得到，所以当时看不到那句原因，只有一句「exit code 1」。
+
+改法有两层：所有调用都走 `gh api` 的完整路径，正文用 `jq -n --rawfile` 生成 JSON 交给 `gh api --input`（顺便去掉 `--notes-file` 的多行引号风险）；两步都补 `GH_REPO: ${github.repository}`，让以后任何需要推断仓库的 `gh` 命令也有落点。另外 PATCH 失败时把 stderr 压成一行 `::error::` 注记——run 日志要 token，注记用匿名 API 就能读到，这样一个看不见的失败下一次能自己说明原因；0 命中的注记也改成附带「已发布的 tag 列表」。

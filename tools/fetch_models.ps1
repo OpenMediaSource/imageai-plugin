@@ -128,7 +128,18 @@ foreach ($id in $sections.Keys)
     }
     $target = Resolve-Target $ModelsDir $weights
     $expected = if ($spec.ContainsKey("sha256")) { $spec["sha256"].ToLowerInvariant() } else { "" }
-    $url = if ($spec.ContainsKey("url")) { $spec["url"] } else { "" }
+    # An ordered list of places the same bytes may live. `url` is the primary;
+    # `url_mirror`/`url_mirror2` are tried only when it cannot be reached or its hash
+    # disagrees, because a host reachable from one network is routinely unreachable
+    # from another, and the hash is what decides either way.
+    $urls = @()
+    foreach ($key in @("url", "url_mirror", "url_mirror2"))
+    {
+        if ($spec.ContainsKey($key) -and -not [string]::IsNullOrWhiteSpace($spec[$key]))
+        {
+            $urls += $spec[$key]
+        }
+    }
 
     if ((Test-Path -LiteralPath $target) -and -not $Force -and $expected.Length -gt 0)
     {
@@ -142,7 +153,7 @@ foreach ($id in $sections.Keys)
         Write-Host "[$id] present but the hash differs, refetching"
     }
 
-    if ([string]::IsNullOrWhiteSpace($url))
+    if ($urls.Count -eq 0)
     {
         Write-Host "[$id] no url in the manifest: put the file at $target yourself"
         ++$skipped
@@ -152,54 +163,65 @@ foreach ($id in $sections.Keys)
     $parent = Split-Path -Parent $target
     if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
 
-    try
+    $fetchedThisOne = $false
+    for ($attempt = 0; $attempt -lt $urls.Count -and -not $fetchedThisOne; ++$attempt)
     {
-        $isArchive = $url -match '(?i)\.zip$'
-        $download = if ($isArchive)
+        $url = $urls[$attempt]
+        if ($attempt -gt 0) { Write-Host "[$id] trying the next source ($($attempt + 1) of $($urls.Count))" }
+        try
         {
-            Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString("N") + ".zip")
-        }
-        else
-        {
-            $target
-        }
-        if ($url -match '^(?i)https?://')
-        {
-            Write-Host "[$id] downloading $url"
-            Invoke-WebRequest -Uri $url -OutFile $download -TimeoutSec 1800
-        }
-        else
-        {
-            $source = if ([IO.Path]::IsPathRooted($url)) { $url } else { Join-Path (Split-Path -Parent $confPath) $url }
-            if (-not (Test-Path -LiteralPath $source)) { throw "no such source $source" }
-            Write-Host "[$id] copying $source"
-            Copy-Item -LiteralPath $source -Destination $download -Force
-        }
-        if ($isArchive)
-        {
-            Write-Host "[$id] unpacking $(Split-Path -Leaf $download)"
-            Expand-WeightAsset -archive $download -target $target -parent $parent
-            Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue
-        }
-
-        if ($expected.Length -gt 0)
-        {
-            $actual = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actual -ne $expected)
+            $isArchive = $url -match '(?i)\.zip$'
+            $download = if ($isArchive)
             {
-                # A wrong file is worse than a missing one: the plugin would load
-                # it as if it were the real weights.
-                Remove-Item -LiteralPath $target -Force
-                throw "sha256 mismatch (expected $($expected.Substring(0, 16))..., got $($actual.Substring(0, 16))...)"
+                Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString("N") + ".zip")
             }
+            else
+            {
+                $target
+            }
+            if ($url -match '^(?i)https?://')
+            {
+                Write-Host "[$id] downloading $url"
+                Invoke-WebRequest -Uri $url -OutFile $download -TimeoutSec 1800
+            }
+            else
+            {
+                $source = if ([IO.Path]::IsPathRooted($url)) { $url } else { Join-Path (Split-Path -Parent $confPath) $url }
+                if (-not (Test-Path -LiteralPath $source)) { throw "no such source $source" }
+                Write-Host "[$id] copying $source"
+                Copy-Item -LiteralPath $source -Destination $download -Force
+            }
+            if ($isArchive)
+            {
+                Write-Host "[$id] unpacking $(Split-Path -Leaf $download)"
+                Expand-WeightAsset -archive $download -target $target -parent $parent
+                Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue
+            }
+
+            if ($expected.Length -gt 0)
+            {
+                $actual = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actual -ne $expected)
+                {
+                    # A wrong file is worse than a missing one: the plugin would load
+                    # it as if it were the real weights.
+                    Remove-Item -LiteralPath $target -Force
+                    throw "sha256 mismatch (expected $($expected.Substring(0, 16))..., got $($actual.Substring(0, 16))...)"
+                }
+            }
+            $size = (Get-Item -LiteralPath $target).Length
+            Write-Host "[$id] ok, $size bytes, sha256 verified"
+            $fetchedThisOne = $true
+            ++$fetched
         }
-        $size = (Get-Item -LiteralPath $target).Length
-        Write-Host "[$id] ok, $size bytes, sha256 verified"
-        ++$fetched
+        catch
+        {
+            Write-Host "[$id] source $($attempt + 1) failed: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
     }
-    catch
+    if (-not $fetchedThisOne)
     {
-        Write-Host "[$id] FAILED: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "[$id] FAILED: no source produced the pinned file" -ForegroundColor Red
         ++$failed
     }
 }

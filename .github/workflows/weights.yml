@@ -62,6 +62,17 @@ jobs:
             sha256: 6dde3fe2440543ccae7c40d175609f83c18aeaa3d8456745c4329ef97ae744bd
             url: https://modelscope.cn/models/Xenova/swin2SR-classical-sr-x2-64/resolve/master/onnx/model.onnx
             license: https://www.apache.org/licenses/LICENSE-2.0.txt
+          # Real-ESRGAN x4plus: the reference weight that used to be committed, then
+          # pulled back out of history on 2026-12-30 (doc 24.7). BSD-3-Clause, so the
+          # licence text is the one already tracked in the repository - there is no URL
+          # that reliably serves it from here.
+          - id: real-esrgan-x4plus
+            version: 1.0.0
+            file: realesrgan-x4.onnx
+            bytes: "67051789"
+            sha256: e9e36c559304d0df3bd2bbccc563d7b86b8acc8078b1e26c900765496fc07502
+            url: https://modelscope.cn/models/cix/ai_model_hub_25_Q3/resolve/master/models/ComputeVision/Super_Resolution/onnx_real_esrgan/model/realesrgan-x4.onnx
+            license_file: model/LICENSE-real-esrgan.txt
     steps:
       - name: Download the weight
         run: |
@@ -85,9 +96,16 @@ jobs:
           fi
 
       # The licence travels with the weight: the archive is what a user ends up with,
-      # and nothing else tells them the terms.
+      # and nothing else tells them the terms. Either fetch it from the weight's own
+      # project (Apache-2.0) or copy the copy already tracked in this repository
+      # (BSD-3-Clause) - the matrix says which.
       - name: Fetch the licence text
+        if: matrix.license != ''
         run: curl -fL --retry 3 --retry-delay 5 -o LICENSE.txt "${{ matrix.license }}"
+
+      - name: Copy the licence text
+        if: matrix.license_file != ''
+        run: cp "${{ matrix.license_file }}" LICENSE.txt
 
       - name: Pack
         run: |
@@ -123,6 +141,7 @@ jobs:
           set -eu
           expected=(
             "weights-swin2sr-x2-1.0.0.zip"
+            "weights-real-esrgan-x4plus-1.0.0.zip"
           )
           for file in "${expected[@]}"; do
             if [ ! -f "dist/${file}" ]; then

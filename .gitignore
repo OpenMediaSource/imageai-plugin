@@ -9,14 +9,14 @@ dist/
 
 # local test material
 models/
-# Downloaded weights: repo-root model/, sibling of src/. Policy (doc §24): only ONE
-# reference weight is vendored, so a checkout runs without a manual download. Every
-# other weight - including anything above ~32 MB - is published as a release asset
-# (workflow weights.yml) and fetched by tools/fetch_models.ps1 from the manifest's
-# `url`; git would keep the blob in history forever otherwise.
+# Downloaded weights: repo-root model/, sibling of src/. Policy (doc §24): NOTHING
+# binary is vendored. A weight committed once is a blob in history forever and every
+# clone pays for it (the 63.9 MiB reference weight cost 80 MiB of history), so each
+# weight ships as a release asset (workflow weights.yml) and tools/fetch_models.ps1
+# pulls it from the manifest's `url` / `url_mirror`. Only the manifest and the licence
+# texts stay tracked here, because a redistribution without its terms is not legal.
 /model/*
 !/model/models.conf
-!/model/realesrgan-x4.onnx
 !/model/LICENSE-real-esrgan.txt
 resource/outImage/
 

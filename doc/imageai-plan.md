@@ -1150,4 +1150,41 @@ url = https://github.com/OpenMediaSource/imageai-plugin/releases/download/weight
 
 - 内容变了就换 `version`（资产名）或换 `id`，因为 `fetch_models.ps1` 按「目标文件名 + sha256」判断「已存在且正确」，同名换内容只会变成永远校验失败；
 - 旧资产不删：历史清单里的 `url` 还指着它；
-- 新权重的 `tile / overlap / align / vram_mb` 必须来自实测（§22、§23 的口径），不允许先写估计值再「跑通了再说」。
+- 新权重的 `tile / overlap / align / vram_mb` 必须来自实测（§22、§23 的口径），不允许先写估计值再「跑通了再说」。### 24.6 主源与镜像：`url` 顺序回退
+
+24.3 的 `url` 只有一个值，实测这不够——同一个地址在不同网络里可达性完全不同。本轮实测（2026-12-30，本机网络）：
+
+| 目标 | 结果 |
+|---|---|
+| `github.com` | 连不上（20 s 超时） |
+| `release-assets.githubusercontent.com` | 连不上（302 后立刻失败） |
+| `api.github.com` | 200，且仓库已转公开后能匿名列出 release 与资产 |
+| `gitee.com` / `modelscope.cn` | 200 |
+
+也就是说 `weights-v1` 的资产（`weights-swin2sr-x2-1.0.0.zip`，**45 351 858 B**，已发布、非草稿、3 个附件齐全）**存在但本机取不到**：`/releases/download/...` 与 `api.github.com/.../releases/assets/<id>` 两条路都 302 到 `release-assets.githubusercontent.com`，然后连接失败。公开仓库只解决了「要 token」，没解决「域名不可达」。
+
+因此清单与脚本改成**按序回退**：
+
+- 键：`url`（主源）、`url_mirror`、`url_mirror2`，按此顺序尝试；
+- 每个源都要过同一把 `sha256`，任一源给出正确文件即算成功；某个源下载失败或哈希不符只记录并继续下一个，全部失败才算失败（`FAILED: no source produced the pinned file`）；
+- 哈希不符时仍会删掉已落位的文件，避免把错文件留在盘上。
+
+`[swin2sr-x2]` 的当下配置：
+
+```ini
+url = https://modelscope.cn/models/Xenova/swin2SR-classical-sr-x2-64/resolve/master/onnx/model.onnx
+url_mirror = https://github.com/OpenMediaSource/imageai-plugin/releases/download/weights-v1/weights-swin2sr-x2-1.0.0.zip
+```
+
+理由：ModelScope 是实测可达的主源（本机 8 s 拿到 54 428 699 B，sha256 通过），且符合「权重来源 ModelScope → HuggingFace → GitHub release」的既有顺序；GitHub 资产作为我们自己发布的归档副本，供境外网络或离线归档使用。
+
+已验证（本机）：
+
+| 场景 | 结果 |
+|---|---|
+| 真实主源（ModelScope 直链） | `ok, 54428699 bytes, sha256 verified`，8 s |
+| 主源缺失、镜像为本地 zip | `source 1 failed` → `trying the next source` → 解包、落位、`sha256 verified` |
+| 主源正常、镜像为坏路径 | 第一次即成功，不再尝试镜像 |
+| 两个源都坏 | `FAILED: no source produced the pinned file`，退出码 1 |
+
+未做：Gitee 镜像仓。`OpenMedia/imageai-plugin` 在 Gitee 上还不存在（API `Not Found Project`），而 `OpenMedia/ImageViewer` 的资产 URL 形如 `https://gitee.com/OpenMedia/ImageViewer/releases/download/v1.0.1/…` 是可用的先例。要做国内镜像时照这条链路建仓、境内上传 zip，再把 `url_mirror` 或 `url` 换过去即可——脚本不需要再改。

@@ -48,6 +48,8 @@ jobs:
   pack:
     name: Pack ${{ matrix.id }}
     runs-on: ubuntu-22.04
+    outputs:
+      exists: ${{ steps.check.outputs.exists }}
     strategy:
       fail-fast: false
       matrix:
@@ -74,11 +76,29 @@ jobs:
             url: https://modelscope.cn/models/cix/ai_model_hub_25_Q3/resolve/master/models/ComputeVision/Super_Resolution/onnx_real_esrgan/model/realesrgan-x4.onnx
             license_file: model/LICENSE-real-esrgan.txt
     steps:
+      # A tag can move without the weights changing - the 2026-12-30 history rewrite
+      # re-pointed weights-v1 at a new commit. Republishing then is not a failure of
+      # anything and must not open an issue, so the tag is checked first and every
+      # later step is guarded on it.
+      - name: Check whether this tag already has a release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${WEIGHTS_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "${WEIGHTS_TAG} already has a release; nothing to publish"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Download the weight
+        if: steps.check.outputs.exists == 'false'
         run: |
           curl -fL --retry 3 --retry-delay 5 -o "${{ matrix.file }}" "${{ matrix.url }}"
 
       - name: Verify size and sha256
+        if: steps.check.outputs.exists == 'false'
         run: |
           set -eu
           expected_bytes="${{ matrix.bytes }}"
@@ -100,14 +120,15 @@ jobs:
       # project (Apache-2.0) or copy the copy already tracked in this repository
       # (BSD-3-Clause) - the matrix says which.
       - name: Fetch the licence text
-        if: matrix.license != ''
+        if: matrix.license != '' && steps.check.outputs.exists == 'false'
         run: curl -fL --retry 3 --retry-delay 5 -o LICENSE.txt "${{ matrix.license }}"
 
       - name: Copy the licence text
-        if: matrix.license_file != ''
+        if: matrix.license_file != '' && steps.check.outputs.exists == 'false'
         run: cp "${{ matrix.license_file }}" LICENSE.txt
 
       - name: Pack
+        if: steps.check.outputs.exists == 'false'
         run: |
           set -eu
           asset="weights-${{ matrix.id }}-${{ matrix.version }}.zip"
@@ -117,6 +138,7 @@ jobs:
           ls -l "$asset"
 
       - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.exists == 'false'
         with:
           name: weights-${{ matrix.id }}
           path: |
@@ -127,6 +149,7 @@ jobs:
   publish:
     name: Publish the weight assets
     needs: pack
+    if: needs.pack.outputs.exists == 'false'
     runs-on: ubuntu-22.04
     permissions:
       contents: write

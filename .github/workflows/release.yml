@@ -47,14 +47,34 @@ jobs:
   verify-version:
     name: Tag matches CMakeLists.txt
     runs-on: ubuntu-22.04
+    outputs:
+      exists: ${{ steps.check.outputs.exists }}
     steps:
+      # A tag can move without the code changing - the 2026-12-30 history rewrite
+      # re-pointed v0.2.0-v0.2.3 at new commits. Rebuilding a release that already
+      # exists is wasted work, and `gh release create` would fail on it anyway, so the
+      # tag is checked first and the packaging job is guarded on the answer.
+      - name: Check whether this tag already has a release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "${RELEASE_TAG} already has a release; nothing to build"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       # A manual dispatch starts from a branch; build the tag, not the branch
       # head, or the version check would compare the tag with unrelated code.
       - uses: actions/checkout@v4
+        if: steps.check.outputs.exists == 'false'
         with:
           ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Compare tag with the project version
+        if: steps.check.outputs.exists == 'false'
         run: |
           version=$(
             sed -nE 's/^project\(imageai-plugin[[:space:]]+VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt \
@@ -74,6 +94,7 @@ jobs:
   windows-package:
     name: Windows x64 / ${{ matrix.variant }} bundle
     needs: verify-version
+    if: needs.verify-version.outputs.exists == 'false'
     runs-on: windows-2022
     strategy:
       fail-fast: false
@@ -149,6 +170,7 @@ jobs:
   publish:
     name: Publish draft release
     needs: windows-package
+    if: needs.verify-version.outputs.exists == 'false'
     runs-on: ubuntu-22.04
     permissions:
       contents: write

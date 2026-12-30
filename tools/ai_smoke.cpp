@@ -10,10 +10,16 @@
 //   imageai_smoke <path to imageai_plugin.dll> [--models <dir>] [--model <id>]
 //
 // Exit code 0 means: the ABI version matches, the manifest parses, and the
-// selected super-resolution model produced a result of the size its manifest
-// promises. When that model also accepts the small smoke image - the dynamic
-// fixtures do - a two-tile pass with a real halo is compared with one untiled
-// pass. For a locally-connected model (conv/RRDB stacks) the two must agree byte
+// selected model produced a result of the size its manifest promises. Both opcodes
+// go through the same path - `IVP_OP_AI_SUPERRES` scales the output, `IVP_OP_AI_DENOISE`
+// is 1:1 (`scale = 0` in the manifest, read as 1 here) - because the seam this tool
+// guards against is the host's tiling loop, not the model's job. Auto-selection
+// prefers a super-resolution record so the CI invocation keeps exercising what it
+// always did; `--model scunet-psnr` reaches the denoise one.
+//
+// When the model also accepts the small smoke image - the dynamic fixtures do - a
+// two-tile pass with a real halo is compared with one untiled pass. For a
+// locally-connected model (conv/RRDB stacks) the two must agree byte
 // for byte; for a model whose output pixel attends to the whole input - Swin2SR
 // and anything else with a global receptive field - a tile can only see its own
 // neighbourhood, so the seam is a tolerance instead: the manifest says which kind
@@ -21,12 +27,13 @@
 // relaxed to "any difference". A fixed-input weight cannot take a 32x24 image at
 // all, so it gets a single pass at its declared minimum and the tiling assertion
 // is reported as skipped rather than failed: forcing it would only measure the
-// harness.
+// harness. The same goes for a model whose `align` is coarser than the seam layout:
+// SCUNet snaps every canvas to a 64 px grid, which a 32x24 image cannot host at all.
 //
-// The `receptive` key is read here, not from the plugin's manifest ABI: it is a
-// property of the weight that only a test needs, and adding a field to
-// `IvpAiModelInfo` would change the ABI for every host. The plugin ignores the key
-// like any other it does not understand.
+// The `receptive` and `align` keys are read here, not from the plugin's manifest
+// ABI: they are properties of the weight that only a test needs, and adding fields
+// to `IvpAiModelInfo` would change the ABI for every host. The plugin ignores keys
+// it does not understand.
 
 #include <algorithm>
 #include <cstdio>
@@ -127,22 +134,20 @@ std::string Trim(const std::string& text)
     return text.substr(begin, end - begin);
 }
 
-// Does this model's output pixel attend to the whole input? Read from
-// `<dir>/models.conf`, section `[<id>]`, key `receptive = global`. Reading the file
-// here instead of through the plugin keeps the manifest ABI out of it: the field
-// only matters to this check. A missing file or key means "local", which is the
-// stricter answer, so a model that needs the tolerance fails loudly rather than
-// silently passing with a looser one.
-bool ReadsGlobalReceptive(const std::string& dir, const char* id)
+// Reads one key of section `[<id>]` from `<dir>/models.conf`, "" when the file,
+// section or key is missing. Reading the file here instead of through the plugin
+// keeps the manifest ABI out of it: both keys below only matter to this check.
+std::string ReadsManifestText(const std::string& dir, const std::string& id,
+    const std::string& key)
 {
-    if (dir.empty() || id == nullptr)
-        return false;
+    if (dir.empty() || id.empty())
+        return std::string();
     std::FILE* file = std::fopen((dir + "/models.conf").c_str(), "rb");
     if (file == nullptr)
-        return false;
+        return std::string();
 
     bool inSection = false;
-    bool global = false;
+    std::string value;
     char line[512];
     while (std::fgets(line, sizeof(line), file) != nullptr)
     {
@@ -160,13 +165,36 @@ bool ReadsGlobalReceptive(const std::string& dir, const char* id)
         const std::size_t equals = text.find('=');
         if (equals == std::string::npos)
             continue;
-        if (Trim(text.substr(0, equals)) != "receptive")
+        if (Trim(text.substr(0, equals)) != key)
             continue;
-        global = Trim(text.substr(equals + 1)) == "global";
+        value = Trim(text.substr(equals + 1));
         break;
     }
     std::fclose(file);
-    return global;
+    return value;
+}
+
+// Does this model's output pixel attend to the whole input? A missing file or key
+// means "local", which is the stricter answer, so a model that needs the tolerance
+// fails loudly rather than silently passing with a looser one.
+bool ReadsGlobalReceptive(const std::string& dir, const char* id)
+{
+    return ReadsManifestText(dir, id == nullptr ? std::string() : id, "receptive") ==
+        "global";
+}
+
+// Integer key, `fallback` when absent or empty. Used for `align`: a model whose
+// canvas grid is coarser than the seam layout cannot be tiled on a small image at
+// all, and saying so beats reshaping the layout into something that runs and proves
+// nothing.
+int ReadsManifestInt(const std::string& dir, const char* id, const char* key,
+    int fallback)
+{
+    const std::string text = ReadsManifestText(dir,
+        id == nullptr ? std::string() : std::string(id), key);
+    if (text.empty())
+        return fallback;
+    return std::atoi(text.c_str());
 }
 
 void FillDesc(IvpBufferDesc& desc, uint32_t role, uint32_t format, int width,
@@ -315,6 +343,7 @@ struct Pick
 {
     bool found = false;
     bool dynamicInput = false;   // takes any size, so it can be tiled
+    uint32_t op = IVP_OP_AI_SUPERRES;   // the opcode this record serves
     IvpAiModelInfo info{};
 };
 
@@ -370,12 +399,17 @@ void QueryManifest(const IvpPluginApi* api, void* instance, const char* wantId,
         const bool installed = (info.flags & IVP_AI_MODEL_FLAG_INSTALLED) != 0;
         const bool superres =
             (info.op_mask & IVP_CAP_BIT(IVP_OP_AI_SUPERRES)) != 0;
+        // A denoise record is 1:1 and runs through the same ABI, so the same
+        // whole-vs-tiled check applies; only the opcode and the output size differ.
+        // Superres wins when a record somehow serves both, because that is the
+        // check CI has always run.
+        const bool denoise = (info.op_mask & IVP_CAP_BIT(IVP_OP_AI_DENOISE)) != 0;
         std::printf("  %s  %s  scale=%d  %s%s%s\n", info.id, info.name,
             info.scale, installed ? "installed" : "missing",
             (info.flags & IVP_AI_MODEL_FLAG_AVAILABLE) ? " available" : "",
             info.reason[0] != '\0' ? info.reason : "");
 
-        if (!installed || !superres)
+        if (!installed || (!superres && !denoise))
             continue;
         if (wantId != nullptr && std::strcmp(wantId, info.id) != 0)
             continue;
@@ -385,23 +419,34 @@ void QueryManifest(const IvpPluginApi* api, void* instance, const char* wantId,
         // nothing better is on offer.
         const bool dynamicInput =
             info.min_width <= kBaseW && info.min_height <= kBaseH;
+        const uint32_t op = superres ? IVP_OP_AI_SUPERRES : IVP_OP_AI_DENOISE;
         if (wantId != nullptr)
         {
             pick.info = info;
             pick.dynamicInput = dynamicInput;
+            pick.op = op;
             pick.found = true;
             continue;
         }
-        if (!pick.found || (dynamicInput && !pick.dynamicInput))
+        // Auto-selection still prefers superres: the CI smoke runs without --model
+        // and must keep exercising the same record it always did. Within one opcode
+        // a dynamic-input record still beats a fixed-input one.
+        const bool betterOp = pick.found && pick.op != IVP_OP_AI_SUPERRES &&
+            op == IVP_OP_AI_SUPERRES;
+        const bool betterShape = pick.found && pick.op == op && dynamicInput &&
+            !pick.dynamicInput;
+        if (!pick.found || betterOp || betterShape)
         {
             pick.info = info;
             pick.dynamicInput = dynamicInput;
+            pick.op = op;
             pick.found = true;
         }
     }
 
     if (wantId != nullptr && !pick.found)
-        std::printf("model '%s' is not an installed super-resolution model\n", wantId);
+        std::printf("model '%s' is not an installed super-resolution or denoise model\n",
+            wantId);
 }
 
 // Signs the plugin's own value for "no opinion": overlap 0 is the host asking
@@ -485,27 +530,48 @@ int main(int argc, char** argv)
     }
 
     const IvpAiModelInfo& model = pick.info;
-    if (model.scale <= 0)
+    // A denoise record is 1:1: `scale = 0` in the manifest means "no upscaling", so
+    // the smoke treats it as 1 and both the buffer sizes and the size assertion work
+    // unchanged. A superres record with no scale is a broken manifest, not a 1:1.
+    if (pick.op == IVP_OP_AI_SUPERRES && model.scale <= 0)
     {
-        std::printf("smoke: '%s' does not upscale (scale %d), skipped\n", model.id,
-            model.scale);
+        std::printf("smoke: '%s' is declared as super-resolution but has scale %d, skipped\n",
+            model.id, model.scale);
         return g_failures != 0 ? 1 : 0;
     }
 
     const IvpAiConfig config = MakeConfig(model);
-    const int scale = model.scale;
+    const int scale = model.scale > 0 ? model.scale : 1;
     const int fullW = std::max(kBaseW, static_cast<int>(model.min_width));
     const int fullH = std::max(kBaseH, static_cast<int>(model.min_height));
-    std::printf("model: %s scale=%d input %dx%d\n", model.id, scale, fullW, fullH);
+    std::printf("model: %s op %s scale=%d input %dx%d\n", model.id,
+        pick.op == IVP_OP_AI_SUPERRES ? "superres" : "denoise", scale, fullW, fullH);
+
+    // A coarse canvas grid makes this check impossible before it starts: every
+    // canvas the tool asks for (a full tile, a tile plus its halo, the clipped
+    // corner) has to land on the model's grid. SCUNet halves the resolution three
+    // times under an 8 px Swin window, so its grid is 64 px and neither a 32x24
+    // image nor the seam layout can host a legal canvas. Say that here, before the
+    // single pass, instead of letting the plugin reject the padding and calling it
+    // "declares no input bounds"; doc 24.10 carries the real-size evidence from
+    // imageai_compare.
+    const int align = ReadsManifestInt(g_modelsDir, model.id, "align", 0);
+    if (align > kSeamTile)
+    {
+        std::printf("tiled check skipped: '%s' snaps every canvas to a %d px grid, "
+                    "which a %dx%d image cannot host at the %d px seam layout; "
+                    "imageai_compare covers it at real size (doc 24.10)\n",
+            model.id, align, fullW, fullH, kSeamTile);
+        return g_failures != 0 ? 1 : 0;
+    }
 
     std::vector<uint8_t> source;
     FillImage(source, fullW, fullH);
 
     std::vector<uint8_t> whole(
         static_cast<std::size_t>(fullW * scale) * fullH * scale * 4, 0);
-    const InvokeResult single = Invoke(plugin.api, plugin.instance,
-        IVP_OP_AI_SUPERRES, config, source, fullW, fullH, whole, fullW * scale,
-        fullH * scale);
+    const InvokeResult single = Invoke(plugin.api, plugin.instance, pick.op, config,
+        source, fullW, fullH, whole, fullW * scale, fullH * scale);
     if (single.status != IVP_STATUS_OK)
     {
         // `fixed-up2x` freezes 64x64 in the graph but declares no bounds, so the
@@ -597,9 +663,8 @@ int main(int argc, char** argv)
             }
             std::vector<uint8_t> tileOut(
                 static_cast<std::size_t>(bufW * scale) * bufH * scale * 4, 0);
-            const InvokeResult one = Invoke(plugin.api, plugin.instance,
-                IVP_OP_AI_SUPERRES, tiled, tileIn, bufW, bufH, tileOut,
-                bufW * scale, bufH * scale);
+            const InvokeResult one = Invoke(plugin.api, plugin.instance, pick.op,
+                tiled, tileIn, bufW, bufH, tileOut, bufW * scale, bufH * scale);
             if (one.status != IVP_STATUS_OK)
             {
                 // The manifest's halo does not fit this model's input; the
@@ -637,9 +702,8 @@ int main(int argc, char** argv)
     if (globalReceptive)
     {
         std::vector<uint8_t> reference(whole.size(), 0);
-        const InvokeResult unpadded = Invoke(plugin.api, plugin.instance,
-            IVP_OP_AI_SUPERRES, tiled, source, fullW, fullH, reference,
-            fullW * scale, fullH * scale);
+        const InvokeResult unpadded = Invoke(plugin.api, plugin.instance, pick.op,
+            tiled, source, fullW, fullH, reference, fullW * scale, fullH * scale);
         if (unpadded.status != IVP_STATUS_OK)
         {
             std::printf("seam check skipped: unpadded single pass: %s %s\n",

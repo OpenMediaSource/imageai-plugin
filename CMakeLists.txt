@@ -167,6 +167,14 @@ if(IMAGEAI_BUILD_TESTS)
     add_test(NAME imageai_smoke
         COMMAND imageai_smoke "$<TARGET_FILE:imageai_plugin>"
             --models "${CMAKE_CURRENT_SOURCE_DIR}/tests/models")
+    # Same check through the denoise opcode, named explicitly because auto-selection
+    # prefers super-resolution (that is what the test above has always exercised).
+    # `denoise-gauss3` is a 3x3 kernel, so the seam is byte-exact there: a wrong
+    # opcode or a 1:1 output size taken from `scale = 0` shows up immediately.
+    add_test(NAME imageai_smoke_denoise
+        COMMAND imageai_smoke "$<TARGET_FILE:imageai_plugin>"
+            --models "${CMAKE_CURRENT_SOURCE_DIR}/tests/models"
+            --model denoise-gauss3)
 
     # Real-image diagnostic: reads a PPM, optionally adds deterministic noise and
     # reports the PSNR of the shipped weights together with a tiled/whole

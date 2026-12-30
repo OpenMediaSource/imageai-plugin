@@ -1013,3 +1013,86 @@ budget   : the 256 MB budget sustains 70x70, and this model's canvas is fixed at
 **去噪没有标定值**：仓库里没有任何真实去噪权重（`denoise` 只出现在测试夹具），`--op denoise` 会直接以 `no usable model for denoise` 退出，所以 22.1 的表里只有超分一行。补齐的条件是拿到一个真实去噪 ONNX（BSD/Apache 许可、可入库或按 §20 白名单忽略），用 `--op denoise --noise 8` 在真实照片上跑同一套数字，再按实测峰值把 `tile / overlap / vram_mb` 写进清单——在拿到之前不编数字。
 
 **测试**：`TestFittedTile()` 覆盖「无预算 / 装得下 / 缩块后可跑（并用 `RunTile` 验证新 tile 真的 OK）/ 固定画布 / 低于最小块 / halo 装不下」六个分支；固定画布那一支用 `FixedInputBackend`（只报固定输入尺寸的假后端）在离屏环境下把分支走到，不需要推理引擎。顺带修掉了一个既有测试缺陷：`TestBudgetedTile()` 的成功用例只分配了 `8 × 4 × 8 × 4 = 1024` 字节，而 4× 超分要写 32 行 × 128 字节 = 4096 字节——本机第一次带真实权重跑测试时就以 `0xC0000374`（堆损坏）退出，改为按目标尺寸分配后复现不出来。
+## 23. P1-5② 动态形状真实权重：Swin2SR x2（E 项）
+
+§22 只证明了「预算 → 缩块 → 续跑」这条链能走通，用的还是 415 B 的临时动态模型。这一节换**真实**的动态形状权重，量它的质量和吞吐，并记录它暴露出来的那条约束。权重按 §20 的偏好顺序取：ModelScope → HuggingFace → GitHub release，是否采纳只由 `sha256` 判定。
+
+### 23.1 为什么是这个权重
+
+`https://modelscope.cn/models/Xenova/swin2SR-classical-sr-x2-64/resolve/master/onnx/model.onnx`，来源 `caidas/swin2SR-classical-sr-x2-64`，Apache-2.0，FP32，**54 428 699 B**，`sha256 = 6dde3fe2440543ccae7c40d175609f83c18aeaa3d8456745c4329ef97ae744bd`，opset 11，28 604 节点。用 `onnx` 读图确认：输入 `pixel_values` 的四轴是 `['batch_size','num_channels','height','width']`、输出 `reconstruction` 同样全动态 —— `AiBackend::InputSize()` 返回 `0/0`，`ResolveHalo()` 无从推导，清单就是唯一的计划来源，这正是 E 项想要的形态。
+
+同仓库还有 `model_fp16.onnx`(32 428 109 B)、`model_q4.onnx`(23 192 795 B)、`model_q4f16.onnx`(15 612 018 B)、`model_quantized.onnx`(21 471 413 B)、`model_uint8.onnx`(19 032 145 B)、`model_bnb4.onnx`(22 222 667 B)，都没采用：体积更小但精度口径不同，先把 fp32 当基线，量化版另开一轮再比。
+
+归一化不用适配：`preprocessor_config.json` 只有 `do_rescale=true`、`rescale_factor=0.00392156862745098`，没有 mean/std，而 `src/backend_ort.cpp` 就是 `/255` 进、`clamp(0,1)*255` 出。
+
+### 23.2 清单
+
+```ini
+[swin2sr-x2]
+name = Swin2SR classical SR x2
+version = 1.0.0
+ops = superres
+backends = cpu
+scale = 2
+tile = 128
+overlap = 8
+align = 8
+vram_mb = 1024
+weights = swin2sr-x2.onnx
+sha256 = 6dde3fe2440543ccae7c40d175609f83c18aeaa3d8456745c4329ef97ae744bd
+license = Apache-2.0
+```
+
+`align` 是这一轮新增的键，见 23.4。`backends=cpu` 不变：DirectML 在本机（GTX 960M）跑任何真实权重都在 `DmlGraphFusionHelper.cpp(588)` 失败，见 §14。
+
+### 23.3 实测（`ref480.ppm`，480x480 真值，闭环 2× → 输入 240x240）
+
+| 计划 | whole | tiled | 每 tile | `tiling:` 差异字节 | 峰值工作集 |
+|---|---|---|---|---|---|
+| tile 128 / halo 8 | 30 000.33 ms | 29 971.99 ms | 4 tiles，7 493.00 ms | 186 845 / 921 600 | 760 MB |
+| tile 128 / halo 16 | 19 695.78 ms | 33 312.22 ms | 8 tiles，8 328.05 ms | 165 963 | — |
+| tile 80 / halo 8（`--vram 512`，对齐后） | — | 26 351.91 ms | 9 tiles，2 927.99 ms | — | — |
+
+质量和 bicubic 对齐口径（PSNR / SSIM / MS-SSIM / GMSD）：
+
+| 方法 | PSNR | SSIM | MS-SSIM | GMSD |
+|---|---|---|---|---|
+| nearest | 23.06 | 0.8585 | 0.9932 | 0.1701 |
+| bicubic | 24.80 | 0.8920 | 0.9914 | 0.1619 |
+| swin2sr-x2（tile 128） | 24.63 | **0.9110** | **0.9921** | **0.1553** |
+| swin2sr-x2（tile 80） | 24.51 | 0.9092 | 0.9919 | 0.1573 |
+
+相对 bicubic：tile 128 是 `−0.18 dB / +0.0189 SSIM / +0.0006 MS-SSIM / −0.0066 GMSD`，tile 80 是 `−0.29 dB / +0.0172 / +0.0005 / −0.0046`。**PSNR 略输、三个感知指标都赢**，和 §21 里 Real-ESRGAN 的形状一致，但幅度小一个量级：这张闭环图是 bicubic 降采样出来的，复原类模型在 PSNR 上天然吃亏，而 SSIM/MS-SSIM/GMSD 同向改善只能来自真实结构。
+
+同一 crop 上的 Real-ESRGAN x4plus 对照（固定 224 画布、闭环 4× → 输入 120x120）：1 tile、10 837.00 ms，nearest 18.76/0.5580/0.9103/0.3754、bicubic 19.65/0.6136/0.9139/0.2523、`real-esrgan-x4plus` 17.31/0.5716/0.8899/0.2767，Δ vs bicubic `−2.34 dB / −0.0420 / −0.0240 / +0.0244`。同一个 480x480 输出，Swin2SR 要 30 s、Real-ESRGAN 只要 10.8 s——4× 模型只看 120x120 的输入，这是倍数决定的，不是模型更快；两条权重各自还有各自的适用面。
+
+### 23.4 暴露的缺陷：动态形状也会要求对齐
+
+`--vram 512` 让 `FittedTile` 把 tile 128 缩到 83，补齐画布 99x99，Swin2SR 在 ORT 里直接炸：
+
+```
+Non-zero status code returned while running Reshape node.
+Name:'/swin2sr/patch_unembed/Reshape'
+Input shape:{1,180,10816}, requested shape:{1,180,99,99}
+```
+
+10816 = 104²：图内部先把自己的画布按 window/pad 8 补到 104，然后在 `patch_unembed` 按「它拿到的 99」拆 patch，两边对不上。**结论：全动态轴并不等于「任意边长都能跑」**，Swin2SR 仍然要求画布是 8 的整数倍，而清单只有 `min_*` / `max_*`，表达不了这条约束，`FittedTile` 一缩就可能落在 8 的非整数倍上。
+
+修法是给清单加一个可选键 `align`（`ModelSpec::align`，0/1 = 无约束）：
+
+- `ModelRegistry` 解析 `align`；未知键本来是故意忽略的，所以旧插件读新清单也不会被打断。
+- `CheckModelGeometry()` 在 min/max 之后按**补齐画布**校验 `align`，不整除就以 `INVALID_ARGUMENT` 拒绝，并把「哪个画布可以」写进消息（`the tile pads to 99x99, which is not a multiple of the model's 8 px alignment; a canvas of 96x96 would be`），这样失败发生在分配之前、且在插件的边界上，而不是在图的第两万多个节点里。
+- `FittedTile()` 缩块时把候选 step 到网格上（每次 step 重新解析 halo，因为更小的 tile 会 clamp 它），给不出对齐值就说「预算允许 83x83，但这个模型要 8 px 对齐，没有更小的 tile 落在网格上」；对齐生效时在 note 里追加 `aligned to its 8 px canvas grid`。
+- `RunTile()` 的预算报错里那个「最大可容纳内边」也先对齐再报，否则宿主照着 99 去请求会再撞一次同一个 Reshape。
+
+`--vram 512` 现在的结果：`tile 128 shrinks to 80 to fit the 512 MB budget, aligned to its 8 px canvas grid`，9 tiles 跑完，质量 `−0.29 dB / +0.0172`。
+
+### 23.5 测试
+
+新增 `TestAlignedCanvas()`，四个分支：画布在网格上（88+2x8=104）跑通；画布偏离（83+2x8=99）被 `INVALID_ARGUMENT` 拒绝且消息带 `8 px alignment` 与 `96x96`；42 MB 预算下 `BudgetedTileLimit` 给 41（非 8 的倍数），`FittedTile` 必须回 24（24+2x8=40 在网格上）并用 `RunTile` 验证真的能跑；`align=96` 这种比 halo 还粗的网格则没有任何 tile，直接说清楚。`ctest` 2/2 通过。
+
+### 23.6 这一节还没做的事
+
+- Apache-2.0 许可正文没取到（GitHub raw 的 SSL 失败、ModelScope 该仓库文件列表里没有 LICENSE 文件），要入库权重得先补 `model/LICENSE-swin2sr.txt`，并在 `.gitignore` 白名单里加 `/model/swin2sr-x2.onnx` 与之对应的一行。本轮只改代码，权重与清单都没进仓库。
+- `imageai_smoke` 断言「tiled 与 whole 逐字节相同」，对 Swin2SR 这种全局注意力模型天然不成立（§22 已记）；要不要按模型类型放宽成容差比较，还没拍板。
+- `vram_mb = 1024` 是按「申明 tile 下整块占用」的口径填的，实测峰值 760 MB 含了 whole 240² 那一次；要更准得只跑 tiled 再测峰值。

@@ -1095,4 +1095,57 @@ Input shape:{1,180,10816}, requested shape:{1,180,99,99}
 
 - Apache-2.0 许可正文没取到（GitHub raw 的 SSL 失败、ModelScope 该仓库文件列表里没有 LICENSE 文件），要入库权重得先补 `model/LICENSE-swin2sr.txt`，并在 `.gitignore` 白名单里加 `/model/swin2sr-x2.onnx` 与之对应的一行。本轮只改代码，权重与清单都没进仓库。
 - `imageai_smoke` 断言「tiled 与 whole 逐字节相同」，对 Swin2SR 这种全局注意力模型天然不成立（§22 已记）；要不要按模型类型放宽成容差比较，还没拍板。
-- `vram_mb = 1024` 是按「申明 tile 下整块占用」的口径填的，实测峰值 760 MB 含了 whole 240² 那一次；要更准得只跑 tiled 再测峰值。
+- `vram_mb = 1024` 是按「申明 tile 下整块占用」的口径填的，实测峰值 760 MB 含了 whole 240² 那一次；要更准得只跑 tiled 再测峰值。## 24. 权重分发策略：仓库只留一个参考权重，其余走 release 资产
+
+§23 把 Swin2SR 量完之后，权重放哪就成了必须定的事：67 MB 的 Real-ESRGAN 已经在仓库里，仓库 `git count-objects -vH` 报 `size: 79.99 MiB`，再加一条 51.9 MiB 就过百兆。这一节定规则。
+
+### 24.1 三条通道与阈值
+
+| 通道 | 适用 | 机制 | 代价 |
+|---|---|---|---|
+| A 随仓库 | 单一参考权重，或 ≤32 MB | `/model/*` 忽略 + 白名单（清单、权重、许可正文）+ `*.onnx binary` | 每个克隆都下载；blob 永久留在历史里 |
+| B release 资产（默认） | 32–100 MB 及所有可选/量化权重 | `weights.yml` 打包上传，清单写 `url` + `sha256`，`tools/fetch_models.ps1` 拉取 | 依赖 release 能出资产；离线机器要手动放文件 |
+| C Git LFS | 不用 | — | 需额度，克隆仍下载全史，与「绿色包不带权重」的定位重复 |
+
+阈值不是拍脑袋：GitHub 单文件 **≥100 MB 硬拒**、**≥50 MB 每次推送告警**，而 git 不会因为文件被删就缩小历史，所以「先入库再说」是不可逆的。
+
+### 24.2 当前归属
+
+| 权重 | 体积 | 通道 |
+|---|---|---|
+| `realesrgan-x4.onnx` | 63.9 MiB | A，且是唯一的 A —— 它让 checkout 即可跑；已在历史里，移出去要改写历史，不值得 |
+| `swin2sr-x2.onnx` | 51.9 MiB | B |
+| fp16 / q4 / q4f16 / uint8 / bnb4 量化版 | 15–32 MB | B，且各自独立 `id`（量化改精度口径，不能同 id 换文件） |
+
+仓库权重总量上限就按 80 MiB 算，再加一个入库权重就得先把大家都挪到 B。
+
+### 24.3 B 通道怎么工作
+
+**打包侧** `.github/workflows/weights.yml`，tag `weights-v*` 触发，与插件版本解耦（插件 release 发代码，这里发权重，换权重不必重编插件）：
+
+- matrix 里每个权重写死 `bytes` 与 `sha256`，**下载后先核这两项再打包**，源站换了内容就让运行失败，而不是把别的东西发出去；
+- 包里是「权重 + 许可正文」（`LICENSE.txt` 从各自许可地址取），因为拿到包的人只会看到这个包；
+- 资产名为 `weights-<id>-<version>.zip`，同时产出 `.zip.sha256` 与 `SHA256SUMS.txt`，`gh release create --draft` 建草稿；
+- 失败开 issue（和插件 release 同一个理由：这个仓库的写入通道能读 issue、读不到 workflow run）。
+
+**消费侧** `tools/fetch_models.ps1` 新增压缩包分支：`url` 以 `.zip` 结尾时下载到临时文件、解到暂存目录、把与清单 `weights` 同名的那个条目移到目标位置、`LICENSE*` 复制到旁边，**然后才比对 `sha256`**。所以 `sha256` 永远是**权重文件**的哈希，不是 zip 的——同一个 pin 换通道也成立。
+
+**清单侧**条目只需要多一行：
+
+```ini
+url = https://github.com/OpenMediaSource/imageai-plugin/releases/download/weights-v1/weights-swin2sr-x2-1.0.0.zip
+```
+
+`url` 对插件是未知键（被忽略），所以同一份清单两边都能用。
+
+### 24.4 已验证 / 未验证
+
+已验证（本机）：本地 zip 资产经 `fetch_models.ps1` 解包、落位、附带 `LICENSE.txt`，`54428699 bytes, sha256 verified`；第二次运行 `present and verified, skipping`。`weights.yml` 用 `yaml.safe_load` 解析通过，jobs 为 `pack/publish/notify-failure`，matrix 只有 `swin2sr-x2`。
+
+未验证（阻塞点）：`publish` 要真的发出资产，而 `v0.2.3` 的 GitHub Release 至今 404（判为 Actions 被禁或额度问题）。也就是说 **B 通道的代码已就位，但资产页还不存在**：在 release 能出资产之前，`weights-v1` 的 URL 是 404，拉取会失败而不是拿到错文件（这是可接受的失败方向）。
+
+### 24.5 换权重的规矩
+
+- 内容变了就换 `version`（资产名）或换 `id`，因为 `fetch_models.ps1` 按「目标文件名 + sha256」判断「已存在且正确」，同名换内容只会变成永远校验失败；
+- 旧资产不删：历史清单里的 `url` 还指着它；
+- 新权重的 `tile / overlap / align / vram_mb` 必须来自实测（§22、§23 的口径），不允许先写估计值再「跑通了再说」。

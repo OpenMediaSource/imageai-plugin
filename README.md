@@ -201,6 +201,7 @@ ffmpeg -i photo.jpg -pix_fmt rgb24 photo.ppm
 imageai_compare --in photo.ppm --out compare --op denoise --noise 12 --seed 7
 imageai_compare --in photo.ppm --scan-halo --op denoise --tile 256
 imageai_compare --in photo.ppm --all-models --backend dml
+imageai_compare --in photo.ppm --op denoise --model scunet-psnr --inset 32
 imageai_compare --self-test
 ```
 
@@ -210,6 +211,20 @@ pass matches the untiled one byte for byte — that is the number the manifest's
 and every op it declares, as one table: one command to confirm no model leaves a
 seam. Neither is registered in `ctest`: they need a photograph and a judgement
 call, not an assertion.
+
+Two flags exist because a 1:1 denoising weight cannot be byte exact, so "differs"
+alone says nothing:
+
+- `--max-step N` prints the worst and mean per-byte difference in 8-bit steps and
+  turns "worst <= N" into a pass (exit 0, `seam: within tolerance`). With
+  `--scan-halo` it also gives quantised models a meaningful "first good enough
+  halo".
+- `--inset N` compares only the interior, dropping an N-pixel band along each
+  border. That band is the tiler's own replicated padding, so `--inset` equal to
+  the halo is what makes the number a seam instead of a padding difference - a
+  single tile covering the whole image reports padding as if it were a seam
+  (`scunet-psnr` at 128x128: worst 19 step with one tile, worst 12 at 512x512 with
+  sixteen).
 
 A super-resolution run also prints quality, because tiling correctness says
 nothing about whether the upscale is any good:

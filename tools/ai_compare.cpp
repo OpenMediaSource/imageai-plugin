@@ -16,7 +16,8 @@
 //   ai_compare --in photo.ppm [--out DIR] [--op denoise|superres|restore]
 //              [--model ID] [--tile N] [--halo N] [--vram MB] [--noise SIGMA]
 //              [--seed N] [--backend cpu|dml|auto] [--gt truth.ppm]
-//   ai_compare --in photo.ppm --scan-halo [--tile N] [--model ID]
+//              [--max-step N]
+//   ai_compare --in photo.ppm --scan-halo [--tile N] [--model ID] [--max-step N]
 //   ai_compare --in photo.ppm --all-models [--backend ...]
 //   ai_compare --self-test
 //
@@ -36,6 +37,20 @@
 // the halo from 0 upwards and stops at the first value whose tiled pass matches
 // the untiled one byte for byte. That number is what belongs in the manifest's
 // `overlap`, and guessing it too high pays for pixels nobody reads.
+//
+// --max-step N relaxes what "matches" means, for weights that cannot be byte
+// exact: 8-bit quantisation makes a 1:1 denoising pass differ from the whole one
+// by rounding. The comparison then also prints the worst and mean difference in
+// 8-bit steps, and a run whose worst step is within N exits 0 instead of 6, so a
+// seam threshold can be a ctest instead of a number read off a screenshot. It
+// applies to --scan-halo too, where it finds the first halo that is good enough.
+//
+// --inset N narrows the comparison to the interior: the N-pixel band along each
+// border is excluded. That band is exactly where the tiler's replicated padding
+// lands, so with `--inset` equal to the halo the reported difference is seam, not
+// "the model saw mirrored edges". Without it a single-tile run reports padding as
+// if it were a seam (SCUNet: worst 19 step at 128x128 with one tile, 0.5 at 512
+// with sixteen).
 //
 // --all-models is the same check for every installed model and every op it
 // declares, as one table: the per-model seam guarantee, in one command.
@@ -756,20 +771,79 @@ struct Counts
 {
     std::size_t bytes = 0;
     std::size_t firstDifference = 0;
+    // Byte counters alone cannot answer "is this a seam or just rounding": a tiled
+    // pass that is off by one step everywhere and one that is off by forty along a
+    // seam both report "bytes differ". So the magnitude is kept too, as 8-bit steps
+    // over every compared byte - `worstStep` is what a tolerance is set against,
+    // `meanStep` is what §24.10 quotes next to it.
+    int worstStep = 0;
+    double meanStep = 0.0;
+    std::size_t compared = 0;
 };
 
 Counts ComparePixels(const Image& reference, const Image& candidate)
 {
     Counts counts;
     const std::size_t common = std::min(reference.rgba.size(), candidate.rgba.size());
+    unsigned long long total = 0;
     for (std::size_t k = 0; k < common; ++k)
     {
-        if (reference.rgba[k] == candidate.rgba[k])
+        const int step = static_cast<int>(reference.rgba[k]) -
+            static_cast<int>(candidate.rgba[k]);
+        const int magnitude = step < 0 ? -step : step;
+        total += static_cast<unsigned long long>(magnitude);
+        if (magnitude > counts.worstStep)
+            counts.worstStep = magnitude;
+        if (step == 0)
             continue;
         if (counts.bytes == 0)
             counts.firstDifference = k;
         ++counts.bytes;
     }
+    counts.compared = common;
+    counts.meanStep = common == 0 ? 0.0
+        : static_cast<double>(total) / static_cast<double>(common);
+    return counts;
+}
+
+// The same comparison over the interior only: everything within `inset` pixels of
+// a border is ignored. This exists because "whole vs tiled" mixes two different
+// findings. The tiler pads every canvas with replicated edge pixels, so on an image
+// with a single tile the whole difference is that padding (SCUNet at 128x128, one
+// 192-wide canvas, reports a worst step of 19 without counting a single seam). With
+// `inset` equal to the halo the comparison keeps every interior seam and drops the
+// padded band, which is the only number that says whether the halo is enough.
+Counts CompareInterior(const Image& reference, const Image& candidate, int inset)
+{
+    Counts counts;
+    const int width = std::min(reference.width, candidate.width);
+    const int height = std::min(reference.height, candidate.height);
+    if (inset < 0 || inset * 2 >= width || inset * 2 >= height)
+        return counts;
+    unsigned long long total = 0;
+    for (int y = inset; y < height - inset; ++y)
+    {
+        const unsigned char* a = reference.row(y) + static_cast<std::size_t>(inset) * 4;
+        const unsigned char* b = candidate.row(y) + static_cast<std::size_t>(inset) * 4;
+        const std::size_t bytes = static_cast<std::size_t>(width - inset * 2) * 4;
+        for (std::size_t k = 0; k < bytes; ++k)
+        {
+            const int step = static_cast<int>(a[k]) - static_cast<int>(b[k]);
+            const int magnitude = step < 0 ? -step : step;
+            total += static_cast<unsigned long long>(magnitude);
+            if (magnitude > counts.worstStep)
+                counts.worstStep = magnitude;
+            if (step == 0)
+                continue;
+            if (counts.bytes == 0)
+                counts.firstDifference = static_cast<std::size_t>(y) * width * 4 +
+                    static_cast<std::size_t>(inset) * 4 + k;
+            ++counts.bytes;
+        }
+        counts.compared += bytes;
+    }
+    counts.meanStep = counts.compared == 0 ? 0.0
+        : static_cast<double>(total) / static_cast<double>(counts.compared);
     return counts;
 }
 
@@ -890,6 +964,16 @@ struct Options
     int tile = 0;
     int halo = -1;
     int vram = 0;
+    // -1 is "byte exact", the only verdict this tool had before denoise weights
+    // existed. A quantised or 1:1 denoising weight never reproduces the whole pass
+    // down to the last bit, so a run has to be able to say "worst step <= N is
+    // acceptable here" and turn that into a pass - otherwise every such model ends
+    // in exit 6 and cannot gate anything in ctest.
+    int maxStep = -1;
+    // 0 compares every pixel; N ignores the N-pixel band along each border, which
+    // is where the tiler's own padding lives. Pair it with `halo` to make the seam
+    // number mean "seams" instead of "seams plus replicated edges".
+    int inset = 0;
     double sigma = 0.0;
     unsigned int seed = 1;
     bool scanHalo = false;
@@ -928,6 +1012,10 @@ bool ParseArgs(int argc, char** argv, Options& options)
             options.halo = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--vram") == 0 && hasNext)
             options.vram = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--max-step") == 0 && hasNext)
+            options.maxStep = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--inset") == 0 && hasNext)
+            options.inset = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--noise") == 0 && hasNext)
             options.sigma = std::atof(argv[++i]);
         else if (std::strcmp(argv[i], "--seed") == 0 && hasNext)
@@ -961,6 +1049,17 @@ bool ParseArgs(int argc, char** argv, Options& options)
     if (options.backend != "cpu" && options.backend != "dml" && options.backend != "auto")
     {
         std::fprintf(stderr, "ai_compare: --backend must be cpu, dml or auto\n");
+        return false;
+    }
+    if (options.maxStep < -1)
+    {
+        std::fprintf(stderr,
+            "ai_compare: --max-step must be 0 or more; omit it to require a byte exact pass\n");
+        return false;
+    }
+    if (options.inset < 0)
+    {
+        std::fprintf(stderr, "ai_compare: --inset must be 0 or more\n");
         return false;
     }
     return true;
@@ -1062,7 +1161,8 @@ void ModelInputSize(const Options& options, const ImageAI::ModelSpec& model,
 // that only reads its own pixel, so the scan starts there instead of at one.
 int ScanHalo(uint32_t opcode, const IvpAiConfig& config,
     const ImageAI::ModelSpec& model, ImageAI::AiBackend& backend, const Image& input,
-    int scale, int tile, int maxHalo, const Image& whole, std::string& error)
+    int scale, int tile, int maxHalo, int tolerance, int inset, const Image& whole,
+    std::string& error)
 {
     for (int halo = 0; halo <= maxHalo; ++halo)
     {
@@ -1075,11 +1175,18 @@ int ScanHalo(uint32_t opcode, const IvpAiConfig& config,
             std::fprintf(stderr, "ai_compare: %s\n", error.c_str());
             return -1;
         }
-        const Counts counts = ComparePixels(whole, tiled);
-        std::printf("  halo %2d: %d tile(s), %llu byte(s) differ%s\n", halo, tiles,
-            static_cast<unsigned long long>(counts.bytes),
-            counts.bytes == 0 ? "  <- seamless" : "");
-        if (counts.bytes == 0)
+        const Counts counts = inset > 0 ? CompareInterior(whole, tiled, inset)
+                                        : ComparePixels(whole, tiled);
+        // "Good enough" is byte exact by default; --max-step makes rounding-only
+        // differences acceptable, which is the only way a 1:1 denoising weight can
+        // have a halo number at all.
+        const bool good = counts.bytes == 0 ||
+            (tolerance >= 0 && counts.worstStep <= tolerance);
+        std::printf("  halo %2d: %d tile(s), %llu byte(s) differ, worst %d step%s\n", halo,
+            tiles, static_cast<unsigned long long>(counts.bytes), counts.worstStep,
+            counts.bytes == 0 ? "  <- seamless"
+                              : (good ? "  <- within tolerance" : ""));
+        if (good)
             return halo;
     }
     return -1;
@@ -1384,12 +1491,14 @@ int main(int argc, char** argv)
         std::printf("reference: whole %8.2f ms\n", wholeMs);
 
         const int found = ScanHalo(opcode, config, *model, *backend, input, scale, tile,
-            maxHalo, whole, error);
+            maxHalo, options.maxStep, options.inset, whole, error);
         if (found < 0)
         {
             std::fprintf(stderr,
-                "ai_compare: no halo up to %d makes the tiled pass exact; the manifest "
-                "`overlap` is too small or the model has global context\n", maxHalo);
+                "ai_compare: no halo up to %d brings the tiled pass %s; the manifest "
+                "`overlap` is too small or the model has global context\n", maxHalo,
+                options.maxStep >= 0 ? "within the --max-step tolerance"
+                                     : "to a byte exact match");
             return 6;
         }
         std::printf("result   : %s needs halo %d at tile %d\n", model->id.c_str(), found,
@@ -1511,6 +1620,9 @@ int main(int argc, char** argv)
     }
     if (options.sigma > 0.0)
         std::printf("noise    : sigma %.1f, seed %u\n", options.sigma, options.seed);
+    if (options.inset > 0)
+        std::printf("inset    : comparing the interior only, %d px band along each border "
+            "excluded (that band is the tiler's own padding)\n", options.inset);
 
     // A fixed-shape export cannot be handed the whole image, so there is nothing
     // to compare the tiled pass against; that is a property of the weight, not a
@@ -1535,7 +1647,10 @@ int main(int argc, char** argv)
         return 4;
     }
     const Image& result = haveWhole ? whole : tiled;
-    const Counts counts = haveWhole ? ComparePixels(whole, tiled) : Counts{};
+    const Counts counts = haveWhole
+        ? (options.inset > 0 ? CompareInterior(whole, tiled, options.inset)
+                             : ComparePixels(whole, tiled))
+        : Counts{};
 
     if (haveWhole)
         std::printf("timing   : whole %8.2f ms, tiled %8.2f ms in %d tile(s) "
@@ -1547,13 +1662,23 @@ int main(int argc, char** argv)
     if (!haveWhole)
         ;
     else if (counts.bytes == 0)
-        std::printf("tiling   : tiled == whole, byte exact (%llu bytes)\n",
-            static_cast<unsigned long long>(whole.rgba.size()));
+        std::printf("tiling   : tiled == whole, byte exact (%llu byte(s) compared)\n",
+            static_cast<unsigned long long>(
+                counts.compared > 0 ? counts.compared : whole.rgba.size()));
     else
-        std::printf("tiling   : %llu of %llu byte(s) differ, first at %llu\n",
+        std::printf("tiling   : %llu of %llu byte(s) differ, first at %llu, worst %d step, "
+            "mean %.3f step\n",
             static_cast<unsigned long long>(counts.bytes),
-            static_cast<unsigned long long>(whole.rgba.size()),
-            static_cast<unsigned long long>(counts.firstDifference));
+            static_cast<unsigned long long>(
+                counts.compared > 0 ? counts.compared : whole.rgba.size()),
+            static_cast<unsigned long long>(counts.firstDifference), counts.worstStep,
+            counts.meanStep);
+    // The verdict below the numbers, because "exit 6" on its own reads like a
+    // failure while a denoising weight can be perfectly fine at one step.
+    if (haveWhole && counts.bytes != 0 && options.maxStep >= 0)
+        std::printf("seam     : %s (worst %d step vs --max-step %d)\n",
+            counts.worstStep <= options.maxStep ? "within tolerance" : "above tolerance",
+            counts.worstStep, options.maxStep);
 
     if (options.sigma > 0.0 && scale == 1)
         std::printf("psnr     : noisy %.2f dB -> result %.2f dB (vs clean)\n",
@@ -1657,5 +1782,6 @@ int main(int argc, char** argv)
         (dir / (prefix + "-input.ppm")).string().c_str(),
         (dir / (prefix + "-result.ppm")).string().c_str(),
         (dir / (prefix + "-compare.ppm")).string().c_str());
-    return !haveWhole || counts.bytes == 0 ? 0 : 6;
+    return !haveWhole || counts.bytes == 0 ||
+        (options.maxStep >= 0 && counts.worstStep <= options.maxStep) ? 0 : 6;
 }

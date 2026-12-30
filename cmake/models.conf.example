@@ -21,6 +21,11 @@
 ;              `tile` and the model, and this value is ignored (a caller that names
 ;              a halo which misses gets an error instead of a silently fixed run)
 ;   vram_mb    the plugin's own estimate at the default tile size
+;   align      optional; the padded canvas must be a multiple of this many pixels.
+;              A dynamic-shape export can still insist on it (Swin2SR pads to its
+;              8 px window and then un-patches at the size it was handed, so an
+;              odd canvas fails inside the graph), and without it a budget that
+;              shrinks the tile can land off the grid. Omit for ordinary exports.
 ;   weights    path relative to this file
 ;   sha256     lowercase hex of the weight file; verified when the manifest loads,
 ;              and a mismatch marks the model uninstalled with a reason

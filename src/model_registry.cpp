@@ -259,6 +259,8 @@ bool ModelRegistry::LoadFromDirectory(const std::string& dir, std::string& error
             current->overlap = static_cast<uint32_t>(std::max(0, ToInt(value)));
         else if (key == "vram_mb")
             current->vramBytes = static_cast<uint64_t>(std::max(0, ToInt(value))) * 1024ull * 1024ull;
+        else if (key == "align")
+            current->align = std::max(0, ToInt(value));
     }
 
     for (ModelSpec& model : models_)

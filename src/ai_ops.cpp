@@ -331,7 +331,7 @@ int FittedTile(const IvpAiConfig& config, const ModelSpec& model, AiBackend& bac
     // The halo is resolved for the tile it pads, so the candidate comes from the
     // halo this tile actually needs and is then re-resolved at its own size: a
     // smaller tile clamps its halo, and a fixed-shape export grows it instead.
-    const int candidate = limit - static_cast<int>(halo) * 2;
+    int candidate = limit - static_cast<int>(halo) * 2;
     if (candidate <= 0)
     {
         note = "the " + std::to_string(config.max_vram_mb) + " MB budget cannot carry "
@@ -341,7 +341,7 @@ int FittedTile(const IvpAiConfig& config, const ModelSpec& model, AiBackend& bac
 
     uint32_t fittedHalo = 0;
     error.clear();
-    const int fittedCanvas =
+    int fittedCanvas =
         ResolvedCanvas(config, model, backend, candidate, fittedHalo, error);
     if (fittedCanvas == 0)
     {
@@ -363,6 +363,40 @@ int FittedTile(const IvpAiConfig& config, const ModelSpec& model, AiBackend& bac
         note = FixedCanvasNote(config, model, fittedCanvas, limit);
         return 0;
     }
+    // A canvas that has to be a multiple of the model's alignment cannot be reached by
+    // an arbitrary shrink, so step the tile down until the canvas lands on the grid.
+    // Only a few pixels are given away, and each step re-resolves the halo because a
+    // smaller tile may clamp it.
+    if (model.align > 1)
+    {
+        int aligned = candidate;
+        int alignedCanvas = fittedCanvas;
+        for (int attempt = 0; attempt < 4; ++attempt)
+        {
+            const int rest = alignedCanvas % model.align;
+            if (rest == 0)
+                break;
+            aligned -= rest;
+            if (aligned <= 0)
+                break;
+            uint32_t nextHalo = 0;
+            error.clear();
+            alignedCanvas = ResolvedCanvas(config, model, backend, aligned, nextHalo, error);
+            if (alignedCanvas == 0)
+                break;
+        }
+        if (aligned <= 0 || alignedCanvas == 0 || alignedCanvas % model.align != 0 ||
+            alignedCanvas > limit)
+        {
+            note = "the " + std::to_string(config.max_vram_mb) + " MB budget allows " +
+                std::to_string(candidate) + "x" + std::to_string(candidate) +
+                ", but this model needs its canvas aligned to " +
+                std::to_string(model.align) + " px and no smaller tile lands on that grid";
+            return 0;
+        }
+        candidate = aligned;
+        fittedCanvas = alignedCanvas;
+    }
     const bool belowMinimum = (model.minWidth > 0 && candidate < model.minWidth) ||
         (model.minHeight > 0 && candidate < model.minHeight);
     if (belowMinimum)
@@ -375,6 +409,8 @@ int FittedTile(const IvpAiConfig& config, const ModelSpec& model, AiBackend& bac
     }
     note = "tile " + std::to_string(tile) + " shrinks to " + std::to_string(candidate) +
         " to fit the " + std::to_string(config.max_vram_mb) + " MB budget";
+    if (model.align > 1)
+        note += ", aligned to its " + std::to_string(model.align) + " px canvas grid";
     return candidate;
 }
 
@@ -427,7 +463,13 @@ IvpStatus RunTile(uint32_t opcode, const IvpAiConfig& config, const ModelSpec& m
     const int tileLimit = BudgetedTileLimit(config, model);
     if (tileLimit > 0 && std::max(paddedWidth, paddedHeight) > tileLimit)
     {
-        const int interiorLimit = tileLimit - padding * 2;
+        // The number offered here is what FittedTile would hand back, so it has to
+        // respect the model's canvas alignment as well: a limit off the grid is not a
+        // tile the run could accept.
+        int canvasLimit = tileLimit;
+        if (model.align > 1)
+            canvasLimit -= tileLimit % model.align;
+        const int interiorLimit = canvasLimit - padding * 2;
         error = "tile " + std::to_string(width) + "x" + std::to_string(height) +
             " pads to " + std::to_string(paddedWidth) + "x" +
             std::to_string(paddedHeight) + " and does not fit the " +
@@ -497,6 +539,22 @@ bool CheckModelGeometry(const ModelSpec& model, int width, int height,
             " exceeds the model's maximum " + std::to_string(model.maxWidth) + "x" +
             std::to_string(model.maxHeight) + "; reduce the tile size";
         return false;
+    }
+    // A dynamic-shape export can still need an aligned canvas: the padding and the
+    // un-patch have to agree, and the graph only finds out in the middle of a run.
+    if (model.align > 1)
+    {
+        const int restWidth = width % model.align;
+        const int restHeight = height % model.align;
+        if (restWidth != 0 || restHeight != 0)
+        {
+            error = "the tile pads to " + std::to_string(width) + "x" +
+                std::to_string(height) + ", which is not a multiple of the model's " +
+                std::to_string(model.align) + " px alignment; a canvas of " +
+                std::to_string(width - restWidth) + "x" +
+                std::to_string(height - restHeight) + " would be";
+            return false;
+        }
     }
     return true;
 }

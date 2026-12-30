@@ -34,6 +34,11 @@ struct ModelSpec
     int32_t maxHeight = 0;
     uint32_t tileSize = 0;      // recommended tile edge, 0 = plugin default
     uint32_t overlap = 0;       // recommended padding per side
+    // The padded canvas must be a multiple of this, 0 or 1 = no constraint. A
+    // dynamic-shape export can still demand it: Swin2SR pads to its 8 px window
+    // internally and then un-patches at the size it was handed, so a 99x99 canvas
+    // fails inside the graph with a reshape error rather than anywhere useful.
+    int32_t align = 0;
     uint64_t weightBytes = 0;
     uint64_t vramBytes = 0;
     bool installed = false;     // weight file is present

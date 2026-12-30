@@ -1169,6 +1169,85 @@ void TestFittedTile()
     CHECK(ImageAI::FittedTile(named, broken, backend, 8, note) == 0);
 }
 
+// A dynamic-shape export can still insist on an aligned canvas: Swin2SR pads to its
+// 8 px window internally and then un-patches at the size it was handed, so a canvas
+// off the grid dies deep inside the graph with a reshape error. The plugin refuses
+// such a tile up front instead, and a budget that shrinks the plan has to hand back
+// a tile that still lands on the grid.
+void TestAlignedCanvas()
+{
+    NearestBackend backend;
+    ImageAI::ModelSpec model;
+    model.id = "aligned-up2x";
+    model.name = model.id;
+    model.scale = 2;
+    model.overlap = 8;
+    model.tileSize = 128;
+    model.align = 8;
+    model.vramBytes = 512ull * 1024ull * 1024ull;
+    model.opMask = IVP_CAP_AI_SUPERRES;
+    model.backendMask = 1u << IVP_AI_BACKEND_CPU;
+    model.installed = true;
+
+    IvpAiConfig config{};
+    config.struct_size = sizeof(IvpAiConfig);
+    config.enabled = 1;
+    config.overlap = 0;
+    config.max_vram_mb = 0;
+
+    // 88 + 2x8 = 104 = 13 x 8: on the grid, so the run is admitted.
+    std::vector<uint8_t> okInput(88 * 88 * 4, 70);
+    std::vector<uint8_t> okOutput(88 * 4 * 88 * 4 * 4, 0);
+    std::string why;
+    CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, config, model, backend, okInput.data(), 88,
+        88, 88 * 4, okOutput.data(), 88 * 4 * 4, why) == IVP_STATUS_OK);
+
+    // 83 + 2x8 = 99: refused by name before anything is allocated, and the message
+    // carries the nearest canvas that would work.
+    std::vector<uint8_t> badInput(83 * 83 * 4, 70);
+    std::vector<uint8_t> badOutput(83 * 4 * 83 * 4 * 4, 0);
+    why.clear();
+    CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, config, model, backend, badInput.data(), 83,
+        83, 83 * 4, badOutput.data(), 83 * 4 * 4, why) == IVP_STATUS_INVALID_ARGUMENT);
+    CHECK(why.find("8 px alignment") != std::string::npos);
+    CHECK(why.find("96x96") != std::string::npos);
+
+    // A 42 MB budget sustains a 41x41 canvas, which is off the grid: the answer has to
+    // be the largest tile that lands on it (24 + 2x8 = 40), not the 25 the limit allows.
+    config.max_vram_mb = 42;
+    const int limit = ImageAI::BudgetedTileLimit(config, model);
+    CHECK(limit == 41);
+    std::string note;
+    const int fitted = ImageAI::FittedTile(config, model, backend, 128, note);
+    CHECK(fitted == 24);
+    CHECK(note.find("aligned") != std::string::npos);
+    if (fitted > 0)
+    {
+        uint32_t halo = 0;
+        why.clear();
+        CHECK(ImageAI::ResolveHalo(config, model, backend, fitted, fitted, halo, why) ==
+            IVP_STATUS_OK);
+        CHECK(fitted + static_cast<int>(halo) * 2 <= limit);
+        CHECK((fitted + static_cast<int>(halo) * 2) % model.align == 0);
+
+        std::vector<uint8_t> input(static_cast<std::size_t>(fitted) * fitted * 4, 70);
+        std::vector<uint8_t> output(
+            static_cast<std::size_t>(fitted) * 4 * fitted * 4 * 4, 0);
+        why.clear();
+        CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, config, model, backend, input.data(),
+            fitted, fitted, fitted * 4, output.data(), fitted * 4 * 4, why) ==
+            IVP_STATUS_OK);
+    }
+
+    // A grid coarser than the halo it needs has no tile at all, and says so instead of
+    // offering one the run would refuse.
+    ImageAI::ModelSpec coarse = model;
+    coarse.align = 96;
+    note.clear();
+    CHECK(ImageAI::FittedTile(config, coarse, backend, 128, note) == 0);
+    CHECK(note.find("aligned") != std::string::npos);
+}
+
 } // namespace
 
 int main()
@@ -1185,6 +1264,7 @@ int main()
     TestFixedShapeHalo();
     TestBudgetedTile();
     TestFittedTile();
+    TestAlignedCanvas();
 
     if (g_failures != 0)
     {

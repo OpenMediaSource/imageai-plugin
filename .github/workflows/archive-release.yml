@@ -44,6 +44,11 @@ jobs:
         id: inspect
         env:
           GH_TOKEN: ${{ github.token }}
+          # Without a checkout there is no git remote, so a `gh` command that infers
+          # the repository (as `gh release edit` does) fails before it reaches the
+          # network - that is why the first attempt died. Every call here names the
+          # repository explicitly now, and this keeps any future one honest too.
+          GH_REPO: ${{ github.repository }}
           RELEASE: ${{ inputs.release }}
         run: |
           set -euo pipefail
@@ -55,7 +60,11 @@ jobs:
              | "\(.id) \(.draft) \(.tag_name // "-")"' releases.json)"
           count="$(printf '%s' "$matches" | grep -c . || true)"
           if [ "$count" -ne 1 ]; then
-            echo "::error::${count} releases match '${RELEASE}'; pass the tag or id of exactly one release"
+            # Naming the published tags turns "0 releases match" into something the
+            # caller can act on: `v0.2.3` was passed here on 2026-12-30 and it had
+            # already been deleted, so the honest answer is the list that does exist.
+            available="$(jq -r '[.[] | select(.draft == false) | .tag_name] | unique | join(", ")' releases.json)"
+            echo "::error::${count} releases match '${RELEASE}'; pass the tag or id of exactly one release (published: ${available})"
             printf '%s\n' "$matches"
             exit 1
           fi
@@ -83,12 +92,18 @@ jobs:
       - name: Put the archived banner on the release
         env:
           GH_TOKEN: ${{ github.token }}
+          # Without a checkout there is no git remote, so a `gh` command that infers
+          # the repository (as `gh release edit` does) fails before it reaches the
+          # network - that is why the first attempt died. Every call here names the
+          # repository explicitly now, and this keeps any future one honest too.
+          GH_REPO: ${{ github.repository }}
           ID: ${{ steps.inspect.outputs.id }}
           TAG: ${{ steps.inspect.outputs.tag }}
           SUPERSEDED_BY: ${{ inputs.superseded_by }}
         run: |
           set -euo pipefail
-          gh api "repos/${GITHUB_REPOSITORY}/releases/${ID}" > release.json
+          api="repos/${GITHUB_REPOSITORY}/releases/${ID}"
+          gh api "$api" > release.json
           name="$(jq -r '.name // ""' release.json)"
           jq -r '.body // ""' release.json > old-body.md
           if grep -qF '> **Archived.**' old-body.md; then
@@ -107,7 +122,19 @@ jobs:
             printf '\n'
             cat old-body.md
           } > new-body.md
-          gh release edit "$TAG" --title "$title" --notes-file new-body.md
+          # The body goes through a JSON file and `gh api --input` rather than
+          # `gh release edit --notes-file`: one layer fewer against the same
+          # endpoint, and no shell quoting of a multi-line body.
+          jq -n --arg name "$title" --rawfile body new-body.md \
+            '{name: $name, body: $body}' > patch.json
+          if ! response="$(gh api -X PATCH "$api" --input patch.json 2>&1)"; then
+            # A run log needs a token to read; an annotation does not. So the reason
+            # is lifted into the annotation instead of being left in the log.
+            reason="$(printf '%s' "$response" | tr '\n' ' ' | cut -c1-700)"
+            echo "::error::PATCH ${api} failed: ${reason}"
+            exit 1
+          fi
+          echo "patched: $(printf '%s' "$response" | jq -c '{id, tag_name, name}')"
           {
             echo ""
             echo "archived: title = \`${title}\`"

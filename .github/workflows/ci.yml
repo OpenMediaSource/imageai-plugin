@@ -144,9 +144,14 @@ jobs:
       - name: Test
         run: ctest --test-dir build-linux --output-on-failure
 
+  # Advisory only: macOS is not a supported platform right now (2026-12-30). The job
+  # stays because a build there still catches portability slips early, but
+  # `continue-on-error` keeps it from turning the whole run red - a red run has to
+  # mean "something this repository supports broke", or nobody reads it.
   macos:
-    name: macOS / AppleClang arm64 (no engine)
+    name: macOS / AppleClang arm64 (no engine, advisory)
     runs-on: macos-15
+    continue-on-error: true
     steps:
       - name: Checkout (with submodules)
         uses: actions/checkout@v4

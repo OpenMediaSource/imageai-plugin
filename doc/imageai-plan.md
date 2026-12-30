@@ -872,32 +872,40 @@ DirectML 在这台机器上建不了这个图（§17），所以本节全部是 
 | `vram_mb − 权重文件字节` | 该 tile 的激活成本 |
 | 预算 − 权重文件字节 | 预算留给激活的部分 |
 
-激活随面积走，所以允许边长是开方律：
+激活随面积走，所以允许边长是开方律。基准边长取的是**声明 tile 补齐后的画布**，不是内尺寸：`vram_mb` 是「跑一次」测出来的，而跑一次引擎看到的是 `tile + 2 × overlap`。按内尺寸缩会把固定形状的导出系统性算小 25%（224 画布按 200 算），正好是最不该算小的一类——它们永远跑不到更小的块。
 
-\[ \text{maxSide} = \left\lfloor \text{tile} \times \sqrt{\dfrac{\text{budget} - \text{weights}}{\text{vram\_mb} - \text{weights}}} \right\rfloor \]
+\[ \text{reference} = \text{tile} + 2 \times \text{overlap}, \quad
+   \text{maxSide} = \left\lfloor \text{reference} \times \sqrt{\dfrac{\text{budget} - \text{weights}}{\text{vram\_mb} - \text{weights}}} \right\rceil \]
 
-没有任何常数是编出来的：两个数都来自清单，权重字节取自文件系统。返回 `0` 表示「没有意见」，覆盖四种情况：`max_vram_mb ≤ 0`（宿主没给预算）、`vram_mb = 0`（清单没估算，仓库里三个夹具都是这个值）、权重文件解析不到（当成 0 字节，宁可算小不算大）、比值 ≥ 1（预算本来就装得下声明 tile，会话数估计已经在管）。
+没有任何常数是编出来的：两个数都来自清单，权重字节取自文件系统。返回 `0` 表示「没有意见」，覆盖四种情况：`max_vram_mb ≤ 0`（宿主没给预算）、`vram_mb = 0`（清单没估算，仓库里三个夹具都是这个值）、权重文件解析不到（当成 0 字节，宁可算小不算大）、比值 ≥ 1（预算本来就装得下声明画布，会话数估计已经在管）。
 
-按 Real-ESRGAN 的实清单（`tile = 200`、`vram_mb = 2048`、权重 67 MB）算出来的边界，纯算术、未经实测：
+按 Real-ESRGAN 的实清单（`tile = 200`、`overlap = 12`、`vram_mb = 2048`、权重 **67051789 B**）算出来的边界。`2048` 这一行在 2026-12-30 本机实测过（见 §22.7），其余是同一公式的算术值：
 
-| 预算 | 允许边长 | 说明 |
-|---|---|---|
-| 2048 MB | 不设限 | 等于声明占用，交给会话数估计 |
-| 1024 MB | 139 | 957/1981 → 0.695 |
-| 512 MB | 94 | 445/1981 → 0.474 |
-| 256 MB | 61 | 189/1981 → 0.309 |
+| 预算 | 允许边长 | 内尺寸（扣 halo 12） | 说明 |
+|---|---|---|---|
+| 2048 MB | 224 | 200 | 恰好等于声明画布，实测接受并跑完 |
+| 1024 MB | 156 | 132 | 961/1984 → 0.696 |
+| 512 MB | 106 | 82 | 448/1984 → 0.475 |
+| 256 MB | 70 | 46 | 192/1984 → 0.311 |
 
 ### 22.2 拦截点与错误文本
 
 `RunTile()` 的顺序是「校验 → 算 halo → 几何窗口 → **预算** → 分配」。预算这一步拿到的是**补齐后**的 `paddedWidth/paddedHeight`，因为引擎看到的是补齐后的画布，按调用方的内尺寸算会低估。
 
-放在这里而不是后端里，有两个原因：后端一次只看见一个 tile，它无法告诉宿主「把哪个数调小」；而 §19.2 定的口径是 tile 归宿主所有，插件只报约束、不改 tile——所以这里也是**拒绝 + 报数**，不自动缩块。
+放在这里而不是后端里，有两个原因：后端一次只看见一个 tile，它无法告诉宿主「把哪个数调小」；而 §19.2 定的口径是 tile 归宿主所有，插件只报约束、不改 tile——所以这里也仍然是**拒绝 + 报数**，不自动缩块（缩块是宿主侧的事，见 §22.7）。
 
 错误文本给出能容纳的最大内尺寸（已扣掉 halo），否则调用方拿到 `OUT_OF_MEMORY` 也不知道往哪改：
 
 ```text
 tile 512x512 pads to 536x536 and does not fit the 256 MB budget this request allows;
 the largest tile that fits at this halo is 37x37
+```
+
+真实权重上的原文（`--vram 256`，固定 224 画布）：
+
+```text
+tile 224x224 pads to 224x224 and does not fit the 256 MB budget this request allows;
+the largest tile that fits at this halo is 70x70
 ```
 
 halo 本身都装不下时改说 `even the halo alone exceeds the budget`，不再给一个负数边长。
@@ -907,10 +915,17 @@ halo 本身都装不下时改说 `even the halo alone exceeds the budget`，不�
 `ai_compare` 新增 `--vram MB`，透传到 `config.max_vram_mb`（主流程、`--scan-halo`、`--all-models` 三处请求都带），并在计划段打印一行：
 
 ```text
-vram     : 256 MB budget, tile up to 61x61
+vram     : 256 MB budget, tile up to 70x70
 ```
 
-不给 `--vram` 时这一行不出现，输出与之前逐字节一致——这条是给「同一台机器换预算做对比」用的，不是新的默认噪音。
+给了预算而计划装不下时，紧跟一行 `budget   :`（§22.7），缩块或说明为什么不缩：
+
+```text
+budget   : the 256 MB budget sustains 70x70, and this model's canvas is fixed at 224x224,
+           so there is no smaller tile to run; one pass at that canvas needs about 2048 MB
+```
+
+不给 `--vram` 时这两行都不出现，输出与之前逐字节一致——这条是给「同一台机器换预算做对比」用的，不是新的默认噪音。
 
 ### 22.4 测试
 
@@ -919,28 +934,82 @@ vram     : 256 MB budget, tile up to 61x61
 | 断言 | 含义 |
 |---|---|
 | `max_vram_mb = 0` → `0` | 没预算不表态 |
-| `512` / `4096` → `0` | 预算够声明 tile，不额外加限制 |
-| `128` → 60..64 | 四分之一预算约等于一半边长（128 × √¼ = 64，减去权重字节） |
+| `512` / `4096` → `0` | 预算够声明画布，不额外加限制 |
+| `128` → 76..80 | 四分之一预算约等于一半画布（160 × √¼ = 80，减去权重字节） |
 | `vram_mb = 0` → `0` | 清单没估算时行为与改动前完全一致（三个夹具与真实无清单树都走这条） |
-| 权重路径不存在 → 仍给 60+ | 未下载的模型也能问出边界，且方向偏保守 |
-| 8×8 tile + 4 MB 预算 → `OUT_OF_MEMORY`，文本含 `budget` 与 `largest tile` | 拒绝发生在分配之前，且报出可容纳边长（halo 钳到 3，补齐 14×14 > 11×11） |
+| 权重路径不存在 → 仍给 76+ | 未下载的模型也能问出边界，且方向偏保守 |
+| 8×8 tile + 3 MB 预算 → `OUT_OF_MEMORY`，文本含 `budget` 与 `largest tile` | 拒绝发生在分配之前，且报出可容纳边长（halo 钳到 3，补齐 14×14 > 12×12） |
 | 同一 tile + 512 MB 预算 → `OK` | 不是「小卡一律拒绝」 |
 
 ### 22.5 验证
 
-| 项 | 期望 | 实测 |
+| 项 | 期望 | 实测（2026-12-30，MSVC 19.43 + Ninja，Release） |
 |---|---|---|
-| `cmake --build build-win-x64 --config Release` | 通过、无新增 warning | 通过，零 warning |
-| `imageai_core_test`（直跑 6 次） | 6/6 退出码 0，`all checks passed` | 6/6 EXIT=0 |
-| `imageai_smoke`（`ctest -R imageai_smoke`） | 通过 | `Passed 0.07 sec` |
+| `cmake --build build-win-x64` | 通过、无新增 warning | 通过，零 warning |
+| `ctest` 全量 | 2/2 通过 | `imageai_core_test` 0.10 s、`imageai_smoke` 0.08 s，100% passed |
+| `imageai_core_test` 直跑（无模型目录） | 退出码 0，`all checks passed` | 退出码 0；ORT 三项按预期 `skipping` |
 | `ai_compare --self-test` | 12 项断言 ok，退出码 0 | `self-test: PASS (0 failure(s))` |
-
-`ctest` 全量在本机跑到 `Start 1: imageai_core_test` 之后停住不动：同一 exe 用 `cmd` 直跑 6 次都是 `EXIT=0`、输出完整到 `all checks passed`，`taskkill` 又报这些 pid 并不存在——本会话的进程计数是失真的，判定为环境侧（沙箱进程句柄）现象，不是程序挂死，故以直跑结果为准。
+| 真实权重 `--vram 256` | 拒绝，边长报 70 | 拒绝，`the largest tile that fits at this halo is 70x70`（见 §22.7） |
+| 真实权重 `--vram 2048` | 接受并跑完 | 1 tile，9294.59 ms |
 
 ### 22.6 没做与原因
 
-- **不自动缩 tile**：§19.2 的边界，tile 是宿主的分块策略（进度、取消粒度、回填矩形都依赖它）。
+- **插件自己不缩 tile**：§19.2 的边界，tile 是宿主的分块策略（进度、取消粒度、回填矩形都依赖它）。插件仍然只拒绝并报数；「同一个 tile 缩到装得下为止」在宿主侧做，见 §22.7。
 - **不在 `QUERY_MODELS` 里上报这个上限**：`QueryModels` 没有 `IvpAiConfig`，没有预算就没有上限可报；要报就得多一个契约字段，而宿主当前不接入。
 - **不动 SDK**：`IvpAiConfig.max_vram_mb` 已经在契约里，本轮只是把它的语义补全。
 - **不改「权重 × 2」的会话数估计**：那是「几个会话同时活着」的粗估，与「单块多大」是两个问题；把两者合成一个公式会让任何一个的调参都影响另一个。
-- **没在真实权重上跑预算扫描**：`model/realesrgan-x4.onnx`（67 MB）不在本工作副本里，表 22.1 的数字是清单算术值；等权重就位再补实测耗时曲线（这属于 ② 那批的验证内容）。
+- **只测得一个耗时点**：真实权重在固定 224 画布上是 9.3 s / 16.8 s 两次单 tile 实测（§22.7），没有画出「预算 → 耗时」曲线——`vram_mb` 的单位是字节不是秒，这条曲线要先有非线性激活的实测样本才有意义。
+
+### 22.7 宿主侧降 tile：`FittedTile`
+
+插件在 §22.2 拒绝并报数，宿主拿到那个数就能自己续跑——同一次运行少一点 tile，而不是整批失败。这一步落在仓库里唯一的分块循环上：`tools/ai_compare.cpp` 的 `RunTiled()` 就是宿主契约的替身（内块切自真实像素、halo 送真实像素、`overlap = -1`），所以降块也写在这里，插件侧只多一个纯函数。
+
+**契约**：`int FittedTile(config, model, backend, tile, note)`，返回给宿主的是「这个预算下能跑的内尺寸」，不是「插件替你决定」：
+
+| 返回 | `note` | 宿主该做什么 |
+|---|---|---|
+| `0` | 空 | 装得下，或压根没预算：按原计划跑 |
+| `> 0` | `tile 200 shrinks to 48 to fit the 128 MB budget` | 换成这个内尺寸重排分块，继续跑 |
+| `0` | 画布固定 / 低于最小块 / halo 装不下 | 无解，让 `RunTile` 用原文拒绝（它会说得更具体） |
+
+实现只有三步：`BudgetedTileLimit()` 给出画布上限 → `candidate = limit − 2 × halo` → 用 `candidate` **重新解析一次 halo**。第三步是必要的，不是谨慎：小 tile 会把 manifest 的 `overlap` 钳小，而固定形状导出反过来把 halo 撑大（`224 − 48` 的一半是 88），两种方向都会让「直接减」算错。
+
+**固定形状的答案**：这类模型永远跑同一个画布，缩到哪儿都是它，所以只有一个诚实的回答——「缩不了，预算是多少才够」：
+
+```text
+budget   : the 256 MB budget sustains 70x70, and this model's canvas is fixed at 224x224,
+           so there is no smaller tile to run; one pass at that canvas needs about 2048 MB
+```
+
+**真实权重实测**（`model/realesrgan-x4.onnx`，67051789 B，`tile 200 / overlap 12 / 固定 1x3x224x224 / vram_mb 2048`，输入 160×120 PPM，CPU 后端，Windows / MSVC 19.43）：
+
+| `--vram` | 结果 | 边长 | 说明 |
+|---|---|---|---|
+| 256 MB | 拒绝，退出码 4 | 70 | 与 §22.1 的表一致；`budget` 行给出「需要 2048 MB」 |
+| 2000 MB | 拒绝，退出码 4 | 221 | 差 27 MB 就没过线，说明基准换成画布后不再低估 |
+| 2048 MB | 接受并跑完 | 224 | 1 tile，**9294.59 ms** |
+| 不给预算 | 跑完 | 224 | 1 tile，**16806.11 ms**（同一台机器，CPU 有其他负载） |
+
+质量（不给预算那次，`--op superres`，闭环：源图 4× 盒式降采样后再超分）：
+
+| 方法 | PSNR | SSIM | MS-SSIM | GMSD |
+|---|---|---|---|---|
+| nearest | 21.95 | 0.6952 | 0.9055 | 0.3696 |
+| bicubic | 22.68 | 0.6924 | 0.9145 | 0.3452 |
+| real-esrgan-x4plus | **23.83** | **0.7141** | 0.9144 | **0.3072** |
+
+相对 bicubic：`+1.15 dB PSNR`、`+0.0217 SSIM`、`−0.0001 MS-SSIM`、`−0.0380 GMSD`。闭环里 MS-SSIM 打平是预期内的（源图是 bicubic 降采样，bicubic 复原天然占优）；GMSD 与 PSNR 同向改善，说明是真细节而不是锐化。
+
+**降块路径的端到端实测**：仓库里没有动态形状的真实权重（实权重是固定 224 画布，永远只有「拒绝」这一条路），所以用 `onnx` 1.24 临时生成了一个 415 B 的动态形状 4× 最近邻模型（`ConvTranspose`、`strides=4`、`group=3`，输入 `[1,3,h,w]` 动态）放在 `%TEMP%\ai-dyn`，清单 `tile 64 / overlap 4 / vram_mb 64`，不进仓库。同一张 160×120 输入、同一套 `RunTiled`：
+
+| `--vram` | 计划 | `budget` 行 | 结果 |
+|---|---|---|---|
+| 32 MB | `tile 43, halo 4` | `tile 64 shrinks to 43 to fit the 32 MB budget` | 1 tile，`tiled == whole, byte exact`，退出码 0 |
+| 16 MB | `tile 28, halo 4` | `shrinks to 28` | 4 tiles，2.32 ms |
+| 8 MB | `tile 17, halo 4` | `shrinks to 17` | 6 tiles，2.30 ms |
+
+三档都是「缩了再跑」而不是「失败退出」，且第一档的整图与分块结果逐字节相同——这就是本轮要补的那条链：拒绝 → 给数 → 宿主换 tile 续跑 → 结果不变。
+
+**去噪没有标定值**：仓库里没有任何真实去噪权重（`denoise` 只出现在测试夹具），`--op denoise` 会直接以 `no usable model for denoise` 退出，所以 22.1 的表里只有超分一行。补齐的条件是拿到一个真实去噪 ONNX（BSD/Apache 许可、可入库或按 §20 白名单忽略），用 `--op denoise --noise 8` 在真实照片上跑同一套数字，再按实测峰值把 `tile / overlap / vram_mb` 写进清单——在拿到之前不编数字。
+
+**测试**：`TestFittedTile()` 覆盖「无预算 / 装得下 / 缩块后可跑（并用 `RunTile` 验证新 tile 真的 OK）/ 固定画布 / 低于最小块 / halo 装不下」六个分支；固定画布那一支用 `FixedInputBackend`（只报固定输入尺寸的假后端）在离屏环境下把分支走到，不需要推理引擎。顺带修掉了一个既有测试缺陷：`TestBudgetedTile()` 的成功用例只分配了 `8 × 4 × 8 × 4 = 1024` 字节，而 4× 超分要写 32 行 × 128 字节 = 4096 字节——本机第一次带真实权重跑测试时就以 `0xC0000374`（堆损坏）退出，改为按目标尺寸分配后复现不出来。

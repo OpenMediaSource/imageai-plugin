@@ -231,8 +231,151 @@ int BudgetedTileLimit(const IvpAiConfig& config, const ModelSpec& model)
     const double ratio = available / activations;
     if (ratio >= 1.0)
         return 0;  // the budget already covers the declared tile: nothing to add
-    const double side = std::sqrt(ratio) * static_cast<double>(model.tileSize);
-    return std::max(1, static_cast<int>(side));
+    // `vram_mb` was measured on a pass, and a pass sees the padded canvas - the tile
+    // plus its halo on both sides - so that is the side the budget scales against.
+    // Scaling from the bare tile under-counts exactly the fixed-shape exports that
+    // never run anything smaller than their canvas.
+    const double reference =
+        static_cast<double>(model.tileSize) + 2.0 * static_cast<double>(model.overlap);
+    if (reference <= 0.0)
+        return 0;
+    const double side = std::sqrt(ratio) * reference;
+    return std::max(1, static_cast<int>(std::lround(side)));
+}
+
+namespace {
+
+// The padded footprint a tile needs once its halo is resolved - the same number
+// RunTile weighs against the budget. Zero means the halo itself cannot be
+// resolved, and `error` then carries the reason the run would have printed.
+int ResolvedCanvas(const IvpAiConfig& config, const ModelSpec& model,
+    AiBackend& backend, int tile, uint32_t& halo, std::string& error)
+{
+    if (tile <= 0)
+        return 0;
+    if (ResolveHalo(config, model, backend, tile, tile, halo, error) != IVP_STATUS_OK)
+        return 0;
+    return tile + static_cast<int>(halo) * 2;
+}
+
+// The single canvas a fixed-shape export accepts, or 0 when the model resizes with
+// the tile. The manifest marks the fixed case by giving min and max the same value.
+int FixedCanvasSide(const ModelSpec& model)
+{
+    if (model.minWidth > 0 && model.minWidth == model.maxWidth &&
+        model.minHeight > 0 && model.minHeight == model.maxHeight)
+        return std::max(model.minWidth, model.minHeight);
+    return 0;
+}
+
+// Whole MB that carries the weight file plus one pass of activations over
+// `canvas`, with `vram_mb` at the declared tile - hence at that tile's padded
+// canvas - as the reference area. Same basis as BudgetedTileLimit, so the two
+// answer the same question about the same budget.
+int CanvasBudgetMb(const ModelSpec& model, int canvas)
+{
+    if (canvas <= 0 || model.tileSize <= 0 || model.vramBytes == 0)
+        return 0;
+    const double weights = static_cast<double>(WeightBytes(model.weights));
+    const double activations = static_cast<double>(model.vramBytes) - weights;
+    if (activations <= 0.0)
+        return 0;
+    const double reference =
+        static_cast<double>(model.tileSize) + 2.0 * static_cast<double>(model.overlap);
+    if (reference <= 0.0)
+        return 0;
+    const double area = static_cast<double>(canvas) * canvas / (reference * reference);
+    const double bytes = weights + activations * area;
+    return static_cast<int>(std::ceil(bytes / (1024.0 * 1024.0)));
+}
+
+// The answer for a model that cannot shrink: it keeps one canvas however small the
+// tile, so the only way through is a bigger budget, and naming that number is more
+// use than repeating the halo arithmetic.
+std::string FixedCanvasNote(
+    const IvpAiConfig& config, const ModelSpec& model, int canvas, int limit)
+{
+    std::string note = "the " + std::to_string(config.max_vram_mb) + " MB budget sustains " +
+        std::to_string(limit) + "x" + std::to_string(limit) +
+        ", and this model's canvas is fixed at " + std::to_string(canvas) + "x" +
+        std::to_string(canvas) + ", so there is no smaller tile to run";
+    const int needed = CanvasBudgetMb(model, canvas);
+    if (needed > config.max_vram_mb)
+        note += "; one pass at that canvas needs about " + std::to_string(needed) + " MB";
+    return note;
+}
+
+} // namespace
+
+int FittedTile(const IvpAiConfig& config, const ModelSpec& model, AiBackend& backend,
+    int tile, std::string& note)
+{
+    note.clear();
+    if (tile <= 0)
+        return 0;
+    const int limit = BudgetedTileLimit(config, model);
+    if (limit <= 0)
+        return 0;  // no budget, or no estimate: the caller's plan is the answer
+
+    uint32_t halo = 0;
+    std::string error;
+    const int canvas = ResolvedCanvas(config, model, backend, tile, halo, error);
+    if (canvas == 0)
+    {
+        note = error;  // unusable for a reason the run itself explains
+        return 0;
+    }
+    if (canvas <= limit)
+        return 0;  // the requested plan fits; nothing to answer
+
+    // The halo is resolved for the tile it pads, so the candidate comes from the
+    // halo this tile actually needs and is then re-resolved at its own size: a
+    // smaller tile clamps its halo, and a fixed-shape export grows it instead.
+    const int candidate = limit - static_cast<int>(halo) * 2;
+    if (candidate <= 0)
+    {
+        note = "the " + std::to_string(config.max_vram_mb) + " MB budget cannot carry "
+            "even the halo the plan needs";
+        return 0;
+    }
+
+    uint32_t fittedHalo = 0;
+    error.clear();
+    const int fittedCanvas =
+        ResolvedCanvas(config, model, backend, candidate, fittedHalo, error);
+    if (fittedCanvas == 0)
+    {
+        // Below half of a fixed canvas there is not even an interior left to pad, so
+        // ResolveHalo refuses before the canvas can be compared: same answer either way.
+        if (const int fixed = FixedCanvasSide(model); fixed > 0)
+        {
+            note = FixedCanvasNote(config, model, canvas, limit);
+            return 0;
+        }
+        note = error;
+        return 0;
+    }
+    if (fittedCanvas > limit)
+    {
+        // A fixed-shape export keeps one canvas however the tile shrinks, so there
+        // is no smaller pass to offer; saying so is better than handing back a tile
+        // that would be refused for exactly the same reason.
+        note = FixedCanvasNote(config, model, fittedCanvas, limit);
+        return 0;
+    }
+    const bool belowMinimum = (model.minWidth > 0 && candidate < model.minWidth) ||
+        (model.minHeight > 0 && candidate < model.minHeight);
+    if (belowMinimum)
+    {
+        note = "the " + std::to_string(config.max_vram_mb) + " MB budget allows " +
+            std::to_string(candidate) + "x" + std::to_string(candidate) +
+            ", below the model's minimum " + std::to_string(model.minWidth) + "x" +
+            std::to_string(model.minHeight);
+        return 0;
+    }
+    note = "tile " + std::to_string(tile) + " shrinks to " + std::to_string(candidate) +
+        " to fit the " + std::to_string(config.max_vram_mb) + " MB budget";
+    return candidate;
 }
 
 IvpStatus RunTile(uint32_t opcode, const IvpAiConfig& config, const ModelSpec& model,

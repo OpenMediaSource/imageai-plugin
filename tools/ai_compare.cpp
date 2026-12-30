@@ -43,7 +43,11 @@
 // --vram MB is the host's budget, and it caps the tile: the manifest's `vram_mb`
 // is the model's estimate at its own `tile`, so the activations scale with area and
 // a smaller budget yields a smaller tile. The plugin refuses a tile above that
-// limit (with the largest that would fit) instead of letting the runtime run out.
+// limit (with the largest that would fit) instead of letting the runtime run out;
+// this tool, standing in for the host, takes the answer and shrinks the tile
+// instead of failing - the same pixels, in more tiles - and prints the shrink.
+// Only when there is nothing to shrink to (a fixed-shape canvas, a minimum tile
+// above the budget) does the run end on the plugin's refusal.
 //
 // Quality is reported as four numbers, not one. PSNR and SSIM say "how close to
 // the truth"; MS-SSIM and GMSD say "how much of the structure survived", and
@@ -980,17 +984,21 @@ uint32_t OpcodeOf(const std::string& op)
     return IVP_OP_AI_DENOISE;
 }
 
-// The tile and halo a run should use: the caller's choice, else the manifest's,
-// else the plugin's own defaults.
-//
 // The tile and halo the loop will use. The halo is asked from the plugin rather
 // than read off the manifest, because a fixed-shape export dictates it: the padded
 // canvas has to land exactly on the size that was baked in, and `overlap` in the
 // manifest is only a hint there. `note` carries the plugin's refusal verbatim when
 // the requested tile cannot reach that size at all, so the failure is printed
 // before the run instead of surfacing as a runtime error.
+//
+// `budgetNote` is the other half of the same question: when `--vram` cannot carry
+// the canvas this tile needs, the tile shrinks to the largest one that fits rather
+// than the pass failing. That is the host's call - the plugin only reports the
+// limit - and it stays visible, because a run that silently walks four times as
+// many tiles is a different measurement from the one that was asked for.
 void ResolvePlan(const Options& options, const ImageAI::ModelSpec& model,
-    ImageAI::AiBackend& backend, int& tile, int& halo, std::string& note)
+    ImageAI::AiBackend& backend, int& tile, int& halo, std::string& note,
+    std::string& budgetNote)
 {
     tile = options.tile > 0 ? options.tile
         : (model.tileSize > 0 ? static_cast<int>(model.tileSize) : 256);
@@ -1002,9 +1010,11 @@ void ResolvePlan(const Options& options, const ImageAI::ModelSpec& model,
     // 0 is "you decide", which is how the plugin is allowed to derive the halo;
     // an explicit --halo is passed through so a conflict is reported, not hidden.
     config.overlap = options.halo >= 0 ? options.halo : 0;
+    config.max_vram_mb = options.vram;
 
     uint32_t resolved = 0;
     note.clear();
+    budgetNote.clear();
     if (ImageAI::ResolveHalo(config, model, backend, tile, tile, resolved, note) !=
         IVP_STATUS_OK)
     {
@@ -1014,6 +1024,26 @@ void ResolvePlan(const Options& options, const ImageAI::ModelSpec& model,
         return;
     }
     halo = static_cast<int>(resolved);
+
+    const int fitted = ImageAI::FittedTile(config, model, backend, tile, budgetNote);
+    if (fitted <= 0)
+        return;  // fits, or nothing to shrink to: the plan stands
+
+    const std::string reason = budgetNote;
+    tile = fitted;
+    // The smaller tile needs its own halo, which is not always the same number: a
+    // clamped halo grows relative to the tile, a fixed-shape export grows to keep
+    // its canvas. A failure here is the run's to explain.
+    note.clear();
+    if (ImageAI::ResolveHalo(config, model, backend, tile, tile, resolved, note) !=
+        IVP_STATUS_OK)
+    {
+        budgetNote = reason + "; " + note;
+        halo = options.halo >= 0 ? options.halo : static_cast<int>(model.overlap);
+        return;
+    }
+    halo = static_cast<int>(resolved);
+    budgetNote = reason;
 }
 
 // What the model itself says about its input, for the plan line. Zero means the
@@ -1246,7 +1276,8 @@ int main(int argc, char** argv)
                 int tile = 0;
                 int halo = 0;
                 std::string planNote;
-                ResolvePlan(options, local, *backend, tile, halo, planNote);
+                std::string budgetNote;
+                ResolvePlan(options, local, *backend, tile, halo, planNote, budgetNote);
 
                 IvpAiConfig config{};
                 config.struct_size = sizeof(IvpAiConfig);
@@ -1279,6 +1310,8 @@ int main(int argc, char** argv)
                     tiles > 0 ? tileMs / tiles : 0.0,
                     haveWhole ? (counts.bytes == 0 ? "exact" : "differs")
                               : "n/a (fixed shape)");
+                if (!budgetNote.empty())
+                    std::printf("  budget   : %s\n", budgetNote.c_str());
                 ++rows;
                 if (counts.bytes != 0)
                     ++failures;
@@ -1313,7 +1346,8 @@ int main(int argc, char** argv)
         int tile = 0;
         int halo = 0;
         std::string planNote;
-        ResolvePlan(options, *model, *backend, tile, halo, planNote);
+        std::string budgetNote;
+        ResolvePlan(options, *model, *backend, tile, halo, planNote, budgetNote);
         // The scan owns the halo, so the manifest's value is only the upper bound
         // it is allowed to search.
         const int maxHalo = std::max<int>(halo, std::min(tile / 2, 16));
@@ -1329,6 +1363,8 @@ int main(int argc, char** argv)
         std::printf("image    : %s %dx%d\n", options.in.c_str(), clean.width, clean.height);
         std::printf("model    : %s scale=%d tile=%d, searching halo 0..%d\n",
             model->id.c_str(), scale, tile, maxHalo);
+        if (!budgetNote.empty())
+            std::printf("budget   : %s\n", budgetNote.c_str());
 
         Image whole;
         double wholeMs = 0.0;
@@ -1412,7 +1448,8 @@ int main(int argc, char** argv)
     }
 
     std::string planNote;
-    ResolvePlan(options, *model, *backend, tile, halo, planNote);
+    std::string budgetNote;
+    ResolvePlan(options, *model, *backend, tile, halo, planNote, budgetNote);
 
     IvpAiConfig config{};
     config.struct_size = sizeof(IvpAiConfig);
@@ -1467,6 +1504,10 @@ int main(int argc, char** argv)
             : std::string("whatever the model's own estimate fits");
         std::printf("vram     : %d MB budget, tile up to %s\n", options.vram,
             allows.c_str());
+        // The shrink is announced with the reason, so the tile printed above is
+        // never read as the one that was asked for.
+        if (!budgetNote.empty())
+            std::printf("budget   : %s\n", budgetNote.c_str());
     }
     if (options.sigma > 0.0)
         std::printf("noise    : sigma %.1f, seed %u\n", options.sigma, options.seed);

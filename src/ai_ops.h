@@ -57,6 +57,21 @@ bool CheckModelGeometry(const ModelSpec& model, int width, int height,
 // and every request with `max_vram_mb = 0` produces - leaves behaviour unchanged.
 int BudgetedTileLimit(const IvpAiConfig& config, const ModelSpec& model);
 
+// The tile a host should run instead of the one it asked for, or 0 for "run your
+// own plan". `RunTile` refuses a tile the budget cannot carry and names the
+// largest that fits; a host that stops there aborts a pass it could have
+// finished, because the same pixels come out of a smaller tile - only in more of
+// them. Which tile to actually walk is the host's decision (progress, cancel and
+// the copy-back rectangle all follow it), so this answers the question without
+// taking it: the plugin still refuses, it just no longer ends the run.
+//
+// A fixed-shape export has one canvas whatever the tile, and a minimum tile
+// above the budget has nowhere to shrink to; both return 0 with `note` saying
+// why, so the caller's own plan fails with RunTile's refusal and its numbers
+// rather than with one made up here.
+int FittedTile(const IvpAiConfig& config, const ModelSpec& model, AiBackend& backend,
+    int tile, std::string& note);
+
 // Pads `input` (RGBA8, `width` x `height`) by the resolved overlap with edge
 // replication, runs one tile on `backend`, crops the padded result and writes
 // `width * scale` x `height * scale` pixels to `output`.

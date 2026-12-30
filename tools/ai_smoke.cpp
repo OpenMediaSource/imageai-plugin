@@ -12,14 +12,25 @@
 // Exit code 0 means: the ABI version matches, the manifest parses, and the
 // selected super-resolution model produced a result of the size its manifest
 // promises. When that model also accepts the small smoke image - the dynamic
-// fixtures do - a two-tile pass with a real halo must equal one untiled pass
-// byte for byte. A fixed-input weight cannot take a 32x24 image at all, so it
-// gets a single pass at its declared minimum and the tiling assertion is
-// reported as skipped rather than failed: forcing it would only measure the
+// fixtures do - a two-tile pass with a real halo is compared with one untiled
+// pass. For a locally-connected model (conv/RRDB stacks) the two must agree byte
+// for byte; for a model whose output pixel attends to the whole input - Swin2SR
+// and anything else with a global receptive field - a tile can only see its own
+// neighbourhood, so the seam is a tolerance instead: the manifest says which kind
+// it is with `receptive = global`, and the tolerance is bounded rather than
+// relaxed to "any difference". A fixed-input weight cannot take a 32x24 image at
+// all, so it gets a single pass at its declared minimum and the tiling assertion
+// is reported as skipped rather than failed: forcing it would only measure the
 // harness.
+//
+// The `receptive` key is read here, not from the plugin's manifest ABI: it is a
+// property of the weight that only a test needs, and adding a field to
+// `IvpAiModelInfo` would change the ABI for every host. The plugin ignores the key
+// like any other it does not understand.
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -45,6 +56,25 @@ constexpr int kBaseH = 24;
 // the tool needs a number of its own to lay tiles out.
 constexpr int kFallbackTile = 16;
 constexpr int kFallbackHalo = 4;
+
+// Upper bounds for the tiled-vs-single seam of a global-receptive-field model,
+// measured on `swin2sr-x2` with the forced layout below: 3451/12288 bytes differ,
+// worst step 19, mean step 0.460 (doc §23.6). A tile sees only its own
+// neighbourhood, so the bytes cannot match; a wrong stride, channel order or halo
+// shows up as a much larger error than this. The bounds sit a quarter above the
+// measurement, and both worst and mean are checked so one bad seam row cannot hide
+// in an acceptable average.
+constexpr int kGlobalMaxStep = 24;
+constexpr double kGlobalMaxMean = 1.0;
+
+// The layout used for that check: small enough to split a 32x24 image into four
+// tiles, and still on swin2sr's alignment - 8 px tiles with a 4 px halo pad to 12
+// at a corner, which the model rejects, while 16 + 2x8 gives 16/24/32 canvases,
+// every one of them a multiple of 8.
+constexpr int kSeamTile = 16;
+constexpr int kSeamHalo = 8;
+
+std::string g_modelsDir;
 
 int g_failures = 0;
 
@@ -82,6 +112,61 @@ const char* StatusText(IvpStatus status)
     default: break;
     }
     return "unknown";
+}
+
+std::string Trim(const std::string& text)
+{
+    std::size_t begin = 0;
+    std::size_t end = text.size();
+    while (begin < end && (text[begin] == ' ' || text[begin] == '\t' ||
+                              text[begin] == '\r' || text[begin] == '\n'))
+        ++begin;
+    while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' ||
+                              text[end - 1] == '\r' || text[end - 1] == '\n'))
+        --end;
+    return text.substr(begin, end - begin);
+}
+
+// Does this model's output pixel attend to the whole input? Read from
+// `<dir>/models.conf`, section `[<id>]`, key `receptive = global`. Reading the file
+// here instead of through the plugin keeps the manifest ABI out of it: the field
+// only matters to this check. A missing file or key means "local", which is the
+// stricter answer, so a model that needs the tolerance fails loudly rather than
+// silently passing with a looser one.
+bool ReadsGlobalReceptive(const std::string& dir, const char* id)
+{
+    if (dir.empty() || id == nullptr)
+        return false;
+    std::FILE* file = std::fopen((dir + "/models.conf").c_str(), "rb");
+    if (file == nullptr)
+        return false;
+
+    bool inSection = false;
+    bool global = false;
+    char line[512];
+    while (std::fgets(line, sizeof(line), file) != nullptr)
+    {
+        const std::string text = Trim(line);
+        if (text.empty() || text[0] == ';' || text[0] == '#')
+            continue;
+        if (text.front() == '[')
+        {
+            const std::string name = Trim(text.substr(1, text.find(']') - 1));
+            inSection = name == id;
+            continue;
+        }
+        if (!inSection)
+            continue;
+        const std::size_t equals = text.find('=');
+        if (equals == std::string::npos)
+            continue;
+        if (Trim(text.substr(0, equals)) != "receptive")
+            continue;
+        global = Trim(text.substr(equals + 1)) == "global";
+        break;
+    }
+    std::fclose(file);
+    return global;
 }
 
 void FillDesc(IvpBufferDesc& desc, uint32_t role, uint32_t format, int width,
@@ -358,6 +443,9 @@ int main(int argc, char** argv)
 #else
             setenv("IMAGEAI_MODELS_DIR", argv[index + 1], 1);
 #endif
+            // Kept for the `receptive` lookup: the plugin resolves the same
+            // directory, but it does not report the key back.
+            g_modelsDir = argv[index + 1];
             ++index;
         }
         else if (std::strcmp(argv[index], "--model") == 0)
@@ -460,11 +548,25 @@ int main(int argc, char** argv)
         return g_failures != 0 ? 1 : 0;
     }
 
-    const int tile = model.tile_size > 0 ? static_cast<int>(model.tile_size)
-                                        : kFallbackTile;
-    const int halo = model.overlap > 0 ? static_cast<int>(model.overlap)
-                                       : kFallbackHalo;
-    std::printf("tiling: %d px tiles with a %d px halo\n", tile, halo);
+    // A global-receptive model has to be tiled small enough for the image to
+    // actually be split, otherwise the check compares one tile against one pass and
+    // proves nothing (0 differing bytes on a 32x24 image with 128 px tiles). Small
+    // tiles are also what makes the seam visible at all.
+    const bool globalReceptive = ReadsGlobalReceptive(g_modelsDir, model.id);
+    int tile = model.tile_size > 0 ? static_cast<int>(model.tile_size) : kFallbackTile;
+    int halo = model.overlap > 0 ? static_cast<int>(model.overlap) : kFallbackHalo;
+    if (globalReceptive)
+    {
+        tile = std::min(tile, kSeamTile);
+        halo = std::min(halo, kSeamHalo);
+        std::printf("tiling: forced to %d px tiles / %d px halo for the seam check "
+                    "(manifest says %u / %u)\n",
+            tile, halo, model.tile_size, model.overlap);
+    }
+    else
+    {
+        std::printf("tiling: %d px tiles with a %d px halo\n", tile, halo);
+    }
 
     // overlap -1 tells the plugin the halo below is real: the tool pads the
     // image itself, so the plugin must not pad again.
@@ -524,8 +626,56 @@ int main(int argc, char** argv)
         }
     }
 
-    CHECK(std::memcmp(whole.data(), assembled.data(), whole.size()) == 0);
-    if (g_failures == 0)
-        std::printf("smoke: tiled result matches the single pass\n");
+    // Byte equality is the right demand only for a locally-connected model. Where
+    // the output depends on the whole input, the single pass and a tile are asked
+    // different questions - and the first of those differences is the harness's
+    // own: the single pass pads by the manifest halo, the tiles are sent with
+    // overlap -1 because the tool already padded them. Comparing those two measures
+    // the padding, not the tiling (worst step 93 on swin2sr-x2). So a
+    // global-receptive model is compared against a second single pass sent the same
+    // way the tiles were, and only then does the remaining seam belong to tiling.
+    if (globalReceptive)
+    {
+        std::vector<uint8_t> reference(whole.size(), 0);
+        const InvokeResult unpadded = Invoke(plugin.api, plugin.instance,
+            IVP_OP_AI_SUPERRES, tiled, source, fullW, fullH, reference,
+            fullW * scale, fullH * scale);
+        if (unpadded.status != IVP_STATUS_OK)
+        {
+            std::printf("seam check skipped: unpadded single pass: %s %s\n",
+                StatusText(unpadded.status), unpadded.text.c_str());
+            return g_failures != 0 ? 1 : 0;
+        }
+
+        int worst = 0;
+        double total = 0.0;
+        std::size_t differing = 0;
+        for (std::size_t index = 0; index < reference.size(); ++index)
+        {
+            const int delta = std::abs(static_cast<int>(reference[index]) -
+                static_cast<int>(assembled[index]));
+            if (delta == 0)
+                continue;
+            ++differing;
+            total += delta;
+            worst = std::max(worst, delta);
+        }
+        const double mean = reference.empty() ? 0.0 : total / reference.size();
+        std::printf(
+            "seam: %zu/%zu bytes differ, worst step %d, mean step %.3f "
+            "(global receptive field, bounds %d / %.2f)\n",
+            differing, reference.size(), worst, mean, kGlobalMaxStep,
+            kGlobalMaxMean);
+        CHECK(worst <= kGlobalMaxStep);
+        CHECK(mean <= kGlobalMaxMean);
+        if (g_failures == 0)
+            std::printf("smoke: tiled result is within the seam tolerance\n");
+    }
+    else
+    {
+        CHECK(std::memcmp(whole.data(), assembled.data(), whole.size()) == 0);
+        if (g_failures == 0)
+            std::printf("smoke: tiled result matches the single pass\n");
+    }
     return g_failures != 0 ? 1 : 0;
 }

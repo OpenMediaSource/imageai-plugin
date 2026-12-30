@@ -435,7 +435,7 @@ Real-ESRGAN 的 ONNX 是 **固定 1x3x224x224 输入**。原实现按「切出�
     [real-esrgan-x4plus]
     scale = 4          tile = 200        overlap = 12
     min_width = min_height = max_width = max_height = 224
-    vram_mb = 2048     license = BSD-3-Clause
+    vram_mb = 1024     license = BSD-3-Clause   ; 2026-12-30 按实测从 2048 收紧，见 §24.8
 
 `min`/`max` 全填 224 不是保守，是这个导出的**事实**：它只接受 224×224，`tile + 2*overlap` 必须正好凑成 224。
 
@@ -747,8 +747,9 @@ Release 上的两个包由 `.github/workflows/release.yml` 在打 tag 时从同�
 
 - 尺寸来自清单记录：输入 `max(32x24, min_*)`，输出乘模型 `scale`，`overlap = 0`
   让插件推导 halo，`model_id` 显式钉住，`--model <id>` 可指定记录。
-- 逐字节的分块断言只对动态输入的夹具成立；固定输入模型打印跳过原因，并指向
-  `imageai_core_test`——那里才测插件为该形状推导的 halo。
+- 逐字节的分块断言只对动态输入且**局部感受野**的模型成立；固定输入模型打印跳过原因，
+  并指向 `imageai_core_test`——那里才测插件为该形状推导的 halo。全局注意力的模型
+  （Swin2SR）改走有界容差，见 §23.5。
 - 失败打印状态名（`INVALID_ARGUMENT` 而不是 `1`）和插件自己的 `error_text`。
 
 ### 20.4 没做与原因
@@ -1091,11 +1092,25 @@ Input shape:{1,180,10816}, requested shape:{1,180,99,99}
 
 新增 `TestAlignedCanvas()`，四个分支：画布在网格上（88+2x8=104）跑通；画布偏离（83+2x8=99）被 `INVALID_ARGUMENT` 拒绝且消息带 `8 px alignment` 与 `96x96`；42 MB 预算下 `BudgetedTileLimit` 给 41（非 8 的倍数），`FittedTile` 必须回 24（24+2x8=40 在网格上）并用 `RunTile` 验证真的能跑；`align=96` 这种比 halo 还粗的网格则没有任何 tile，直接说清楚。`ctest` 2/2 通过。
 
-### 23.6 这一节还没做的事
+### 23.6 全局感受野的分块断言（2026-12-30 补）
 
-- Apache-2.0 许可正文没取到（GitHub raw 的 SSL 失败、ModelScope 该仓库文件列表里没有 LICENSE 文件），要入库权重得先补 `model/LICENSE-swin2sr.txt`，并在 `.gitignore` 白名单里加 `/model/swin2sr-x2.onnx` 与之对应的一行。本轮只改代码，权重与清单都没进仓库。
-- `imageai_smoke` 断言「tiled 与 whole 逐字节相同」，对 Swin2SR 这种全局注意力模型天然不成立（§22 已记）；要不要按模型类型放宽成容差比较，还没拍板。
-- `vram_mb = 1024` 是按「申明 tile 下整块占用」的口径填的，实测峰值 760 MB 含了 whole 240² 那一次；要更准得只跑 tiled 再测峰值。## 24. 权重分发策略：仓库只留一个参考权重，其余走 release 资产
+`imageai_smoke` 原来断言「tiled 与 whole 逐字节相同」。这对 Swin2SR 天生不成立，实测把不成立的原因拆成了两层：
+
+| 比法 | 结果 |
+|---|---|
+| 单遍（按清单 halo 补齐画布）vs 分块（`overlap = -1`，工具自己补 halo） | 7230/12288 字节不同、worst step 93 —— 这差异量的是**补齐方式**，不是分块 |
+| 单遍（`overlap = -1`）vs 分块（16 px 块、8 px halo，图 32x24 被切成 4 块） | 3451/12288 字节不同、worst step **19**、mean step **0.460** —— 这才是分块本身的接缝 |
+
+结论：断言要分「局部/全局感受野」两类，且只有后者需要用容差，而容差必须用**同语义**的两次调用对比才有意义。清单新增可选键 `receptive = global`（插件忽略它，`imageai_smoke` 自己读 `models.conf`，因此不动 `IvpAiModelInfo` 的 ABI）。判据是 worst step ≤ 24 且 mean step ≤ 1.00（实测值上浮约 25%），两者同时成立才算过。
+
+为什么小图像不能用清单里的 128 px 块：32x24 装得下一块，一次调用就等于整图，断言变成空转（实测 0/12288）。所以全局模型在冒烟里固定用 16 px 块 / 8 px halo——16+2x8 在 Swin2SR 的 8 px 网格上（8+2x4=12 会被 `align` 拒绝，这一点也实测过）。
+
+**非空转的反向证据**：把 `receptive = global` 从清单副本里删掉，同一个冒烟立刻回到严格比较并失败（退出码 1，差异就是第一行的 worst 93）。带该键时通过：`3451/12288 bytes differ, worst step 19, mean step 0.460`。
+
+### 23.7 这一节还没做的事
+
+- Apache-2.0 许可正文没取到（GitHub raw 的 SSL 失败、ModelScope 该仓库文件列表里没有 LICENSE 文件），要入库权重得先补 `model/LICENSE-swin2sr.txt`。权重现在走 release 资产（§24.7），所以这条只影响「随包分发许可正文」。
+- `vram_mb` 的标定见 §24.8（只跑 tiled 的峰值）。## 24. 权重分发策略：仓库只留一个参考权重，其余走 release 资产
 
 §23 把 Swin2SR 量完之后，权重放哪就成了必须定的事：67 MB 的 Real-ESRGAN 已经在仓库里，仓库 `git count-objects -vH` 报 `size: 79.99 MiB`，再加一条 51.9 MiB 就过百兆。这一节定规则。
 
@@ -1150,7 +1165,10 @@ url = https://github.com/OpenMediaSource/imageai-plugin/releases/download/weight
 
 - 内容变了就换 `version`（资产名）或换 `id`，因为 `fetch_models.ps1` 按「目标文件名 + sha256」判断「已存在且正确」，同名换内容只会变成永远校验失败；
 - 旧资产不删：历史清单里的 `url` 还指着它；
-- 新权重的 `tile / overlap / align / vram_mb` 必须来自实测（§22、§23 的口径），不允许先写估计值再「跑通了再说」。### 24.6 主源与镜像：`url` 顺序回退
+- 新权重的 `tile / overlap / align / vram_mb` 必须来自实测（§22、§23 的口径），不允许先写估计值再「跑通了再说」；
+- 可选键 `receptive = global` 只给 `imageai_smoke` 看，插件不认识也不该认识（不进 `IvpAiModelInfo`）：它决定分块断言走逐字节还是容差（§23.6）。局部感受野的模型**不要**写这个键，否则接缝问题会被容差盖掉。
+
+### 24.6 主源与镜像：`url` 顺序回退
 
 24.3 的 `url` 只有一个值，实测这不够——同一个地址在不同网络里可达性完全不同。本轮实测（2026-12-30，本机网络）：
 
@@ -1224,3 +1242,18 @@ git filter-branch --force \
 **流转后的清单与流水线**：`[real-esrgan-x4plus]` 补齐 `url`（ModelScope）与 `url_mirror`（`weights-v2` 资产），`weights.yml` 的 matrix 增加一行并把该资产加进 `publish` 的核对清单。这份权重的许可正文**不从网上取**，而是新增可选的 `license_file` 键，直接 `cp model/LICENSE-real-esrgan.txt`——本机网络没有可靠的 BSD-3 原文地址，而仓库里这份是当初随权重入库、已核对过的。
 
 **已验证**：改写后 `git rev-list --objects --all` 不再含该 blob；`fetch_models.ps1 -Only real-esrgan-x4plus` 从 ModelScope 重拉到 67 051 789 B 且哈希通过；`ctest` 与 `ai_compare --op superres --model real-esrgan-x4plus` 与改写前逐位一致（见下方实测），`weights-v2` 的 release 合并了 `weights-real-esrgan-x4plus-1.0.0.zip` 与 `SHA256SUMS.txt`。
+
+### 24.8 `vram_mb` 的标定：只跑 tiled 测峰值
+
+§22.8/§23 的 `vram_mb` 是按「声明 tile 下整块占用」的口径填的估计值，其中 Swin2SR 的 760 MB 那次峰值含了整图 240² 那一遍，不是分块成本。这一轮把整图排除掉再测：让 **whole 不可能成立**，进程峰值就只能来自分块。
+
+方法：`Start-Process -PassThru` 起 `imageai_compare`，每 200 ms `$p.Refresh()` 后取 `PeakWorkingSet64` 的最大值——库里的进程对象不刷新就一直是启动时那份快照（第一次测出来 5 MB 就是这个坑）。
+
+| 权重 | 输入 | 计划 | 峰值工作集 | 声明 `vram_mb` |
+|---|---|---|---|---|
+| `swin2sr-x2` | 960x540 | `tile 128`、40 块、whole 不可能（960x540 不在 8 px 网格） | **673 MB** | 1024 |
+| `real-esrgan-x4plus` | 480x480（闭环 4× → 120x120，画布固定 224） | 1 块、whole 不可能（固定输入） | **707 MB** | 2048 → **1024** |
+
+两边峰值同量级（一次 224² 画布的会话代价），声明值留 45%–52% 余量：不要贴着实测值填，否则换一台机器上 ORT 的 arena 略大一点就变成 `OUT_OF_MEMORY`，而固定输入的权重连「缩块重试」这条退路都没有。Real-ESRGAN 由 2048 收紧到 1024，Swin2SR 的 1024 经测量证明够用、不改。
+
+尚未标定的：`denoise` 没有任何真实权重（`--op denoise` 只能走夹具），所以它的 `vram_mb` 仍是估计值。

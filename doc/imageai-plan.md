@@ -1274,6 +1274,8 @@ git filter-branch --force \
 
 用法：Actions → *Cleanup draft release* → *Run workflow*，`release` 填 `501630492`。删掉的只是这个 release 对象，`v0.2.3` 这个 git tag 是独立对象，会留着——将来要真发 0.2.3，照 §20.4 的流程从该 tag 出包即可（`release.yml` 的「release 已存在就跳过」守卫不会挡住它）。
 
+**2026-12-30：这条通道真的用了一次**，`501630492` 已被删掉，仓库当前没有已知的草稿残留（`releases` 列表里只剩 `weights-v1`/`v2`/`v3` 三条已发布）。工作流留着，因为「草稿没人收尾」是会重复出现的形状，不是一次性事故。
+
 ### 24.10 第一个真实去噪权重：SCUNet-PSNR
 
 §22.8 留的空缺是「`denoise` 只有测试夹具」。补它要跨过三道门：可选源、许可、以及权重自己的画布约束。
@@ -1304,16 +1306,20 @@ git filter-branch --force \
 
 halo 只能取到 32 不是保守：`tile 128` 时工具把 halo 上限夹在 `tile/2 - 1 = 63`，而画布 `128 + 2h` 必须落在 64 的网格上——`h = 32` 给出 192（唯一比 128 大的合法值），再大就越界成 254 被 `align` 拒绝（实测 `--halo 64` 被夹到 63 后立刻以 `INVALID_ARGUMENT` 退出）。想要更多上下文只能抬 `tile`，代价是每块平方级变慢，128 是这块 CPU 上的合适点。
 
-**接缝质量**（512x512 真实照片，`test_lake.png` 裁切）：whole 15.2 s、tiled 36.8 s / 16 块（2.30 s/块）；`ai_compare` 报 `354323 of 1048576 byte(s) differ`。这个数字不能直接当接缝误差读——它比的是 8 位字节。用 Python 直接跑 512 的整图再和 `denoise-result.ppm` 比：
+**接缝质量**（512x512 真实照片，`test_lake.png` 裁切）。这一节在 2026-12-30 重测并**推翻**了当天的旧数字：旧表写的是「worst 0.5 step、mean 0.235 step、`>1 step` 为 0」，来自一个临时 Python 脚本比对 `denoise-result.ppm`——而 `ai_compare` 在 `haveWhole` 时写出的 `denoise-result.ppm` 就是整图结果，拿它当「分块结果」比是错的。逐字节计数 `354323` 当时是对的，幅度是错的（§23.6 记过同一类坑：临时脚本的口径要先对得住工具的计数）。
 
-| 指标 | 值 |
-|---|---|
-| worst | **0.5 step** |
-| mean | **0.235 step** |
-| `> 1 step` 的像素 | **0** |
-| `≥ 0.5 step` 的像素 | 20 / 786 432 |
+现在 `ai_compare` 自己打印幅度（`tiling` 行带 `worst`/`mean`，单位是 8 位步进），同一命令可复现：
 
-也就是说分块与整图的差全在 8 位量化舍入以内，32 px halo 对 Swin-Conv 主干够用；`354323` 那个计数是两套 8 位输出的取整差异，不是接缝。
+| 组合（512x512，tile 128 / halo 32） | 差异字节 | worst | mean |
+|---|---|---|---|
+| 全图比较 | 354 323 / 1 048 576 | **22 step** | 0.449 step |
+| `--inset 32`（只比内部，去掉 tiler 自己的 padding 带） | 257 847 / 802 816 | **12 step** | 0.389 step |
+
+耗时同一 run：whole 11.0 s、tiled 23.7 s / 16 块（1.48 s/块）。
+
+所以原来那句「全在量化舍入以内」不成立：平均差 0.39 step 确实接近舍入，但存在最差 12 step 的少量点——SCUNet 的全局上下文在拼接处真的会留痕，不是纯取整。32 px halo 仍然够用（对比 §23.6 里按 halo 补齐的整遍能到 worst 93），只是账要按真实数字记。
+
+**halo 不能当参数扫**：`--halo 0` 在 `ResolveHalo` 里是「你决定」，插件照样回 32；`--halo 4` 之类把画布 `128+2h` 推出 64 网格，被 `align` 拒；`--halo 64` 被夹到 63 后同样被拒。也就是说 `tile 128 / halo 32` 是这块权重唯一合法的组合，接缝数字只能当**记录值**用，不是可搜索的变量。
 
 **耗时与峰值**（1920x1080 输入、135 块，whole 不可能：1920 不在 64 网格上）：1.47 s/块、总 199 s、**分块峰值 422 MB**；512 整图那一遍峰值 1020 MB。`vram_mb = 1024` 因此留 2.4× 余量，而且这个权重**能**缩块续跑（画布可降到 128 = 64 + 2x32，仍在网格上），不像固定输入的 Real-ESRGAN 只能拒绝。
 
@@ -1328,3 +1334,67 @@ halo 只能取到 32 不是保守：`tile 128` 时工具把 halo 上限夹在 `t
 最后那条是刻意的：冒烟的接缝布局是 16 px 块 / 8 px halo、图只有 32x24，64 网格连一个合法画布都放不下（试过按 `align` 反推布局，角落画布必然落在网格外），硬套只会得到一条永远为 0 的空断言。所以 SCUNet 的接缝证据仍然只有 `ai_compare` 那两张表，冒烟对它只说「为什么跳过」。守卫放在单遍之前，否则会先被插件以「画布 54x46 不在网格上」拒绝，报成 `single pass skipped` 而看不出真正原因。
 
 `fetch_models.ps1` 不需要改：`url` 是 ModelScope 直链，`url_mirror` 指向 `weights-v3` 的资产（matrix 已加 `scunet-psnr` 一行 + `license_file = model/LICENSE-scunet.txt`，`publish` 的核对清单同步加了 `weights-scunet-psnr-1.0.0.zip`）。
+### 24.11 `weights-v3` 的第一次失败：下载不是一条 `curl` 的事
+
+`weights-v3` 第一次跑（run `52749164357`）在 `Pack scunet-psnr` 失败，`Publish` 被跳过，`weights-v3` 没有 release，而清单里的 `url_mirror` 已经指着它——线上等于指向一个 404。
+
+失败位置是步骤级的、不是猜的：`Download the weight` = failure，`Verify size and sha256` 之后全部 skipped，同一 run 里 `Pack swin2sr-x2`、`Pack real-esrgan-x4plus` 都 success。job 日志要 token（连接器只给步骤结论），所以能确定的是「同一条流水线上另外两个模型同时段下载成功」，也就是网络整体通、挂的是这**一次** 91 MB 的传输。
+
+修法不是加长超时这一件事，而是让下载变成「多源 + 可诊断」：
+
+| 改动 | 理由 |
+|---|---|
+| `fetch()` 包一层 | 主源失败还要能落到备用源 |
+| `--retry-all-errors` + `--connect-timeout 30 --max-time 1200` | `-fL --retry 3` 默认只重试部分错误码，传输中断不重试 |
+| `-A "imageai-plugin weights workflow"` | 空 UA 是 CDN 侧最常见的拒绝理由 |
+| `-w 'http=%{http_code} bytes=%{size_download}'` | 下次失败时日志里直接有状态码与实收字节，不用再猜 |
+| `url_alt`（仅 `scunet-psnr`） | 同一份文件换网络：`huggingface.co` 在开发机不通（§24.6），但 runner 天然能到；主源仍是国内可达的 ModelScope |
+
+补 `url_alt` 不降低信任：`Verify size and sha256` 在 `Pack` 之前，备用源拿到的字节不对照样被拒，所以「换源」只解决可达性，不参与判定。
+
+重推 tag（`git push --delete` 后 `git tag -f` 再推）触发 run `52750025691`：三个 `Pack` + `Publish` 全 success，release `weights-v3`（id `503901279`）七个资产——`weights-scunet-psnr-1.0.0.zip` 42 174 892 B、`weights-swin2sr-x2-1.0.0.zip` 45 351 858 B、`weights-real-esrgan-x4plus-1.0.0.zip` 62 116 448 B 加三个 `.sha256` 与 `SHA256SUMS.txt`。
+
+zip 比 onnx 小一半不是缺内容：SCUNet 的 fp32 权重压缩率就是 0.46（对照 swin2sr 0.83、real-esrgan 0.93），压缩发生在校验之后。重跑走「删 tag 再推」而不是 `gh run rerun`，同样是因为开发机没有 `gh` 也没有 token。
+
+### 24.12 `weights-v1` 的归档通道
+
+GitHub 的 release 没有 archive 标志。归档的实际含义只有两条：**资产按字节留着**（它是回滚目标，删了就断了所有指向它的镜像），以及**superseded 这件事要一眼可见**。所以做法是标题加 `[ARCHIVED]` 前缀、正文顶部加一段 banner，其余一律不动。
+
+这又是一个需要 `contents: write` 的动作（连接器的 release 调用只读、开发机没 `gh`），所以加了 `.github/workflows/archive-release.yml`，只在 `workflow_dispatch` 下跑：
+
+- 入参 `release` 收 tag 或数字 id，`jq` 精确匹配、必须恰好一条；
+- `draft` 为真直接 `::error::`：草稿对外 404，给它加 banner 等于什么都没改却报成功；
+- 幂等：正文已以 `> **Archived.**` 开头就跳过并报 no-op，重跑不会叠 banner；
+- 不删 release、不碰资产。
+
+用法：Actions → *Archive release* → *Run workflow*，`release` 填 `weights-v1`（id `503533540`）。`weights-v1` 只有 swin2sr 一个资产，`weights-v2` 起两个权重齐全，`weights-v3` 再加 SCUNet——两代之后它就是纯回滚点。
+
+### 24.13 SCUNet 的 DirectML：是进程崩，不是「打不开的路」
+
+想给 `[scunet-psnr]` 声明 `backends = cpu,dml` 之前先量了一遍（`build-win-x64-dml`，ORT 1.20.1 + DirectML 1.15.2 的既有组合）：
+
+| 组合 | 结果 |
+|---|---|
+| `scunet-psnr` dml，512x512 | **进程退出 `-1073741819`（0xC0000005 访问违例）**，无结果 |
+| `scunet-psnr` dml，128x128 | 同上（与画布大小无关） |
+| `scunet-psnr` cpu，128x128（同一个 dml 构建） | 跑通：whole 1855.60 ms、tiled 4029.89 ms / 1 tile，`35968 of 65536 byte(s) differ`（denoise 整图 vs 分块本来就不同，见 §24.10） |
+| `swin2sr-x2` dml，480x480（对照） | 优雅失败，exit 4：`tile (0,0) failed: inference failed:` |
+
+所以 `backends = cpu` **不变**。§16.1 定的口径是「声明即承诺」，而这里 dml 承诺的不是一条打不开的路，是会把插件宿主进程直接打崩的路径——访问违例不可捕获，宿主只能看到进程消失，比 `UNSUPPORTED` 难解释得多。要开 dml 得先定位这个 AV（是 1.20.1 + DirectML 1.15.2 的组合，还是 6639 节点图的 DML 图融合），不是往清单里加一个词的事。
+
+值得记一笔：SCUNet 在 DML 上比 Real-ESRGAN 走得更远——后者在 §14 是建会话就抛异常（消息还空），SCUNet 的会话建起来了（只打了「部分节点没分到首选 EP」的警告），崩在后面。这条线索留给真要修 DML 的时候用。
+
+### 24.14 `ai_compare` 的 `--max-step` / `--inset`：让「差多少」变成一个数
+
+原来 `ai_compare` 只有两种结论：逐字节相同（exit 0）或不同（exit 6）。对超分权重够用，对 1:1 去噪权重不够——`denoise` 的整图与分块永远不会逐字节相同，于是每一个去噪模型都只能停在 exit 6，`ctest` 无法据此设门，人只能去看「多少字节不同」这个不含幅度的数字。
+
+补两个开关，都是围绕「幅度」而不是「计数」：
+
+| 开关 | 作用 |
+|---|---|
+| `--max-step N` | 先算每个字节的 8 位步进，打印 `worst`/`mean`；最差 ≤ N 时判为通过（exit 0），并在 `seam` 行说明是 within 还是 above。`--scan-halo` 也读它，于是「第一个够用的 halo」对量化/1:1 权重也有意义 |
+| `--inset N` | 只比内部，丢掉每边 N px 的边带。这条带子正是 tiler 自己那圈复制像素，所以取 `N = halo` 时剩下的差异才是接缝 |
+
+`--inset` 不是锦上添花，是纠错工具：单块覆盖整图时（128x128 输入、tile 128、canvas 192）`ai_compare` 报 `worst 19 step`，那不是接缝而是 padding——整图里只有一块，一条接缝都没有。带上 `--inset 32` 之后同一张图的内部差才可比。
+
+**为什么没有加 128x128 的 ctest**（原计划项）：量完发现它测的是 padding 不是接缝（worst 19、mean 1.002，且只有一块），而 SCUNet 的 tile/halo 被 64 网格锁死（见 §24.10 末），没有第二个合法组合可以拿来做「坏 halo 应当失败」的反证——那样加出来的是一个不会失败的固定数字断言，只能证明代码没坏，不能证明接缝是好的。真要有门，得是 320 或 512 的图（每个 tile 的画布都落在图内，内部才有干净接缝），512 那一遍要 35 s 且需要 786 KB 的 PPM 进仓库、还要 91 MB 权重在场（CI 里没有），成本与收益不成比例。所以接缝这条证据留在 §24.10 的记录值上，`--max-step` 留给将来真的要门的时候用。

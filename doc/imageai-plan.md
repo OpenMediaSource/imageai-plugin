@@ -430,7 +430,7 @@ Real-ESRGAN 的 ONNX 是 **固定 1x3x224x224 输入**。原实现按「切出�
 
 下载来的真实权重统一放在仓库根的 `model/`（与 `src/` 平级），把一个目录当「权重仓库」用；`tests/models` 保留给 `ctest` 用的小夹具（`make_test_model.py` 生成，体积以字节计）。两者分开的理由是生命周期不同：夹具可以随时重新生成、必须永远小，权重是外部资产、几十兆且由人手工拷入；混在一个目录里会让 `fetch_models.ps1` 的默认目标和 `ctest` 的搜索路径互相污染。
 
-`model/` 用**白名单式忽略**：`.gitignore` 里是 `/model/*` 加两条 `!` 例外（`models.conf`、`LICENSE-real-esrgan.txt`），**任何权重都不入库**——原先「67 MB 基准权重随检出入库、检出即可跑」的安排在 §24.7 被撤销，历史也已改写。权重是 BSD-3-Clause，**再分发必须带版权声明与许可原文**，所以 `model/LICENSE-real-esrgan.txt` 仍留在仓库里，并由 `weights.yml` 复制进权重包；缺了它这次分发在许可上就不成立。
+`model/` 用**白名单式忽略**：`.gitignore` 里是 `/model/*` 加三条 `!` 例外（`models.conf`、`LICENSE-real-esrgan.txt`、`LICENSE-scunet.txt`），**任何权重都不入库**——原先「67 MB 基准权重随检出入库、检出即可跑」的安排在 §24.7 被撤销，历史也已改写。权重是 BSD-3-Clause，**再分发必须带版权声明与许可原文**，所以 `model/LICENSE-real-esrgan.txt` 仍留在仓库里，并由 `weights.yml` 复制进权重包；缺了它这次分发在许可上就不成立。
 
     [real-esrgan-x4plus]
     scale = 4          tile = 200        overlap = 12
@@ -1130,9 +1130,10 @@ Input shape:{1,180,10816}, requested shape:{1,180,99,99}
 |---|---|---|
 | `realesrgan-x4.onnx` | 63.9 MiB | B —— 曾走 A（见 §24.7），2026-12-30 从历史移除后与 `swin2sr` 同一通道 |
 | `swin2sr-x2.onnx` | 51.9 MiB | B |
+| `scunet-psnr.onnx` | 87.0 MiB | B —— 第一个真实去噪权重（§24.10），Apache-2.0 正文随包 |
 | fp16 / q4 / q4f16 / uint8 / bnb4 量化版 | 15–32 MB | B，且各自独立 `id`（量化改精度口径，不能同 id 换文件） |
 
-仓库里现在一个二进制都没有：`model/` 只有 `models.conf` 与许可正文。`git count-objects -vH` 的 `size` 由 80.15 MiB 降到约 5 MiB（§24.7 实测）。
+仓库里现在一个二进制都没有：`model/` 只有 `models.conf` 与两份许可正文（BSD-3-Clause、Apache-2.0）。`git count-objects -vH` 的 `size` 由 80.15 MiB 降到约 5 MiB（§24.7 实测）。
 
 ### 24.3 B 通道怎么工作
 
@@ -1284,9 +1285,9 @@ git filter-branch --force \
 | 文件 | `SCUNet-PSNR.onnx`，**91 264 256 B**，本机 9 s 下完 |
 | `sha256` | `b0f8c12f1575bb49e39a85924152f1c6d4b527a4aae0432c9e5c7397123465e3` |
 | 图 | opset 14、IR 7、6639 节点，输入输出都是动态 NCHW float32 |
-| 许可 | 仓卡写 `license: mit`，上游 cszn/SCUNet 是 Apache-2.0 —— **两说并存，未定** |
+| 许可 | **Apache-2.0**（上游 cszn/SCUNet 的 `LICENSE`，11 409 B；仓卡写的 MIT 只管导出代码） |
 
-许可这条必须先说清楚：两种说法都记在清单注释里，但**没有**随权重分发任何许可正文。要把它做成 release 资产（`weights.yml` 的 `license_file`）就得先拿到其中一个的原文；在确认之前只走 ModelScope 直链。
+许可这条当天就定了，判据是「谁训练了权重，谁定条款」：`deepghs/image_restoration` 的仓卡写 `license: mit`，那覆盖它自己写的导出/Python 代码；权重本身来自 cszn/SCUNet，该仓库的 API 元数据是 `Apache-2.0`，`LICENSE` 正文 11 409 B（`sha256 db7c4e3148d7ff287423d0d62716c6519c71cbcabeb0369cf24c4e14a33865cb`）。做法是把那份正文**原样**存成 `model/LICENSE-scunet.txt`（`.gitignore` 白名单再开一条），这样 `weights.yml` 的 `license_file` 能把条款随包带走，符合 §24.2 那条「再分发必须带原文」；Apache-2.0 还要求保留出处，所以清单与文档都写明来源仓（cszn/SCUNet）与导出者（deepghs/image_restoration）。
 
 **画布约束是实测出来的**，不是读图读出来的——动态轴不等于任意尺寸。逐尺寸喂随机噪声：
 
@@ -1316,6 +1317,14 @@ halo 只能取到 32 不是保守：`tile 128` 时工具把 halo 上限夹在 `t
 
 **耗时与峰值**（1920x1080 输入、135 块，whole 不可能：1920 不在 64 网格上）：1.47 s/块、总 199 s、**分块峰值 422 MB**；512 整图那一遍峰值 1020 MB。`vram_mb = 1024` 因此留 2.4× 余量，而且这个权重**能**缩块续跑（画布可降到 128 = 64 + 2x32，仍在网格上），不像固定输入的 Real-ESRGAN 只能拒绝。
 
-**覆盖边界要说清**：`imageai_smoke` 现在只跑 `ops = superres` 的模型，对 `scunet-psnr` 会打印 `not an installed super-resolution model` 并按跳过处理——这不是失败，但也等于没测。所以这个权重的证据全部来自 `ai_compare`（上面两张表）。若以后把冒烟的比对扩到 1:1，还必须对 `align > 16` 的模型说清楚跳过：冒烟的接缝布局是 16 px 块 / 8 px halo、图只有 32x24，而 64 网格连一个合法画布都放不下（本轮试过按 align 反推布局，结论是角落画布必然落在网格外），硬套只会得到一条永远是 0 的空断言。
+**覆盖边界与冒烟的扩展**（同日补）：`imageai_smoke` 原来只跑 `ops = superres`，对 `scunet-psnr` 会打印 `not an installed super-resolution model` ——等于没测。现在它两个 opcode 共用同一条路径：`scale = 0` 读成 1（1:1），`invoke` 传记录自己的 `opcode`，尺寸断言按 `scale` 算，`receptive` / `align` 两个键都从 `models.conf` 里读（不进 `IvpAiModelInfo`）。自动选择**仍然优先超分**，所以 CI 那条 `imageai_smoke` 覆盖的还是原来的记录；另外新增 `imageai_smoke_denoise`（`--model denoise-gauss3`）作为 1:1 的回归，3x3 核在小图上逐字节可比：
 
-`fetch_models.ps1` 与 `weights.yml` 都不需要改：清单里的 `url` 已经是 ModelScope 直链，`url_mirror` 暂时留空（没有 release 资产）；等许可确定、要发布成资产时，matrix 加一行 `scunet-psnr` + `license_file` 即可。
+| 运行 | 结果 |
+|---|---|
+| `imageai_smoke`（自动，超分夹具） | 通过（与改动前同一记录） |
+| `imageai_smoke_denoise`（`denoise-gauss3`） | `model: … op denoise scale=1`，`tiled result matches the single pass` |
+| `imageai_smoke --model scunet-psnr` | `tiled check skipped: 'scunet-psnr' snaps every canvas to a 64 px grid, which a 32x24 image cannot host at the 16 px seam layout` |
+
+最后那条是刻意的：冒烟的接缝布局是 16 px 块 / 8 px halo、图只有 32x24，64 网格连一个合法画布都放不下（试过按 `align` 反推布局，角落画布必然落在网格外），硬套只会得到一条永远为 0 的空断言。所以 SCUNet 的接缝证据仍然只有 `ai_compare` 那两张表，冒烟对它只说「为什么跳过」。守卫放在单遍之前，否则会先被插件以「画布 54x46 不在网格上」拒绝，报成 `single pass skipped` 而看不出真正原因。
+
+`fetch_models.ps1` 不需要改：`url` 是 ModelScope 直链，`url_mirror` 指向 `weights-v3` 的资产（matrix 已加 `scunet-psnr` 一行 + `license_file = model/LICENSE-scunet.txt`，`publish` 的核对清单同步加了 `weights-scunet-psnr-1.0.0.zip`）。

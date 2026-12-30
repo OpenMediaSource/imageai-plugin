@@ -75,6 +75,19 @@ jobs:
             sha256: e9e36c559304d0df3bd2bbccc563d7b86b8acc8078b1e26c900765496fc07502
             url: https://modelscope.cn/models/cix/ai_model_hub_25_Q3/resolve/master/models/ComputeVision/Super_Resolution/onnx_real_esrgan/model/realesrgan-x4.onnx
             license_file: model/LICENSE-real-esrgan.txt
+          # SCUNet-PSNR: the first real denoise weight (doc 24.10). Apache-2.0 is the
+          # upstream network's licence (cszn/SCUNet, LICENSE 11 409 B); the export
+          # repository's card says MIT, which covers their export code, not the trained
+          # weights. The text is tracked in the repository because raw.githubusercontent
+          # does not answer from the development machine, and the archive must carry
+          # the terms with the weight.
+          - id: scunet-psnr
+            version: 1.0.0
+            file: scunet-psnr.onnx
+            bytes: "91264256"
+            sha256: b0f8c12f1575bb49e39a85924152f1c6d4b527a4aae0432c9e5c7397123465e3
+            url: https://modelscope.cn/models/deepghs/image_restoration/resolve/master/SCUNet-PSNR.onnx
+            license_file: model/LICENSE-scunet.txt
     steps:
       # A tag can move without the weights changing - the 2026-12-30 history rewrite
       # re-pointed weights-v1 at a new commit. Republishing then is not a failure of
@@ -171,6 +184,7 @@ jobs:
           expected=(
             "weights-swin2sr-x2-1.0.0.zip"
             "weights-real-esrgan-x4plus-1.0.0.zip"
+            "weights-scunet-psnr-1.0.0.zip"
           )
           for file in "${expected[@]}"; do
             if [ ! -f "dist/${file}" ]; then

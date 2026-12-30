@@ -18,6 +18,7 @@ models/
 /model/*
 !/model/models.conf
 !/model/LICENSE-real-esrgan.txt
+!/model/LICENSE-scunet.txt
 resource/outImage/
 
 # fetched third-party drops: vendored, so a clone builds without network access.

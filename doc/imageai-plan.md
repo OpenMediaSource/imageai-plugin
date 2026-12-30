@@ -1011,7 +1011,7 @@ budget   : the 256 MB budget sustains 70x70, and this model's canvas is fixed at
 
 三档都是「缩了再跑」而不是「失败退出」，且第一档的整图与分块结果逐字节相同——这就是本轮要补的那条链：拒绝 → 给数 → 宿主换 tile 续跑 → 结果不变。
 
-**去噪没有标定值**：仓库里没有任何真实去噪权重（`denoise` 只出现在测试夹具），`--op denoise` 会直接以 `no usable model for denoise` 退出，所以 22.1 的表里只有超分一行。补齐的条件是拿到一个真实去噪 ONNX（BSD/Apache 许可、可入库或按 §20 白名单忽略），用 `--op denoise --noise 8` 在真实照片上跑同一套数字，再按实测峰值把 `tile / overlap / vram_mb` 写进清单——在拿到之前不编数字。
+**去噪当时没有标定值**：那一轮仓库里没有任何真实去噪权重（`denoise` 只出现在测试夹具），`--op denoise` 会直接以 `no usable model for denoise` 退出，所以 22.1 的表里只有超分一行。补齐的条件是拿到一个真实去噪 ONNX（许可清晰、可入库或按 §20 白名单忽略），用 `--op denoise` 在真实照片上跑同一套数字，再按实测峰值把 `tile / overlap / vram_mb` 写进清单——在拿到之前不编数字。**已于 §24.10 补齐**（SCUNet-PSNR）。
 
 **测试**：`TestFittedTile()` 覆盖「无预算 / 装得下 / 缩块后可跑（并用 `RunTile` 验证新 tile 真的 OK）/ 固定画布 / 低于最小块 / halo 装不下」六个分支；固定画布那一支用 `FixedInputBackend`（只报固定输入尺寸的假后端）在离屏环境下把分支走到，不需要推理引擎。顺带修掉了一个既有测试缺陷：`TestBudgetedTile()` 的成功用例只分配了 `8 × 4 × 8 × 4 = 1024` 字节，而 4× 超分要写 32 行 × 128 字节 = 4096 字节——本机第一次带真实权重跑测试时就以 `0xC0000374`（堆损坏）退出，改为按目标尺寸分配后复现不出来。
 ## 23. P1-5② 动态形状真实权重：Swin2SR x2（E 项）
@@ -1258,7 +1258,7 @@ git filter-branch --force \
 
 两边峰值同量级（一次 224² 画布的会话代价），声明值留 45%–52% 余量：不要贴着实测值填，否则换一台机器上 ORT 的 arena 略大一点就变成 `OUT_OF_MEMORY`，而固定输入的权重连「缩块重试」这条退路都没有。Real-ESRGAN 由 2048 收紧到 1024，Swin2SR 的 1024 经测量证明够用、不改。
 
-尚未标定的：`denoise` 没有任何真实权重（`--op denoise` 只能走夹具），所以它的 `vram_mb` 仍是估计值。
+尚未标定的：`denoise` 的 `vram_mb` 曾长期是估计值，现由 §24.10 的 SCUNet-PSNR 实测补上（tiled 峰值 422 MB）；测试夹具仍写 `vram_mb = 0`（不表态），那是刻意的。
 
 ### 24.9 草稿 release 的收尾通道
 
@@ -1272,3 +1272,50 @@ git filter-branch --force \
 - 命中信息与删除结果都写进 job summary。
 
 用法：Actions → *Cleanup draft release* → *Run workflow*，`release` 填 `501630492`。删掉的只是这个 release 对象，`v0.2.3` 这个 git tag 是独立对象，会留着——将来要真发 0.2.3，照 §20.4 的流程从该 tag 出包即可（`release.yml` 的「release 已存在就跳过」守卫不会挡住它）。
+
+### 24.10 第一个真实去噪权重：SCUNet-PSNR
+
+§22.8 留的空缺是「`denoise` 只有测试夹具」。补它要跨过三道门：可选源、许可、以及权重自己的画布约束。
+
+**选源**：按 §20 的偏好顺序走。HuggingFace 在本机连不上（`huggingface.co:443` 超时，与 §24.6 记录的 GitHub 资产域名同一个待遇），GitHub release 资产同样取不到，所以只剩 ModelScope。ModelScope 上按关键词搜不到图像去噪，最后是在 `cix/ai_model_hub_25_Q3` 的分类目录里确认**没有**去噪项（只有超分、增强、检测等），改去查 `deepghs/image_restoration`——那是 NAFNet/SCUNet 的 ONNX 导出仓，`SCUNet-PSNR.onnx` 与 `SCUNet-GAN.onnx` 各 91 264 256 B。取 PSNR 版（客观指标版更适合当默认去噪）。
+
+| 项 | 值 |
+|---|---|
+| 文件 | `SCUNet-PSNR.onnx`，**91 264 256 B**，本机 9 s 下完 |
+| `sha256` | `b0f8c12f1575bb49e39a85924152f1c6d4b527a4aae0432c9e5c7397123465e3` |
+| 图 | opset 14、IR 7、6639 节点，输入输出都是动态 NCHW float32 |
+| 许可 | 仓卡写 `license: mit`，上游 cszn/SCUNet 是 Apache-2.0 —— **两说并存，未定** |
+
+许可这条必须先说清楚：两种说法都记在清单注释里，但**没有**随权重分发任何许可正文。要把它做成 release 资产（`weights.yml` 的 `license_file`）就得先拿到其中一个的原文；在确认之前只走 ModelScope 直链。
+
+**画布约束是实测出来的**，不是读图读出来的——动态轴不等于任意尺寸。逐尺寸喂随机噪声：
+
+| 画布 | 结果 |
+|---|---|
+| 64x64 | 跑通，0.43 s |
+| 96 / 104 / 112 | `trans_block/msa/Reshape`：`{1,12,12,256}` 无法改写成 `{1,1,8,1,8,256}` |
+| 128x128 | 跑通，1.01 s |
+| 144 / 160 / 200 / 224 | 同样的 Reshape 失败（不同层的窗口数对不上） |
+
+原因：每级 Swin 窗口是 8 px，UNet 又降采样三次，所以画布必须是 `8 × 2³ = 64` 的倍数。这直接写进清单 `align = 64`。
+
+**清单取值与理由**（`[scunet-psnr]`）：`ops = denoise`、`scale = 0`（1:1，与夹具 `denoise-gauss3` 同口径）、`tile = 128`、`overlap = 32`、`align = 64`、`vram_mb = 1024`。
+
+halo 只能取到 32 不是保守：`tile 128` 时工具把 halo 上限夹在 `tile/2 - 1 = 63`，而画布 `128 + 2h` 必须落在 64 的网格上——`h = 32` 给出 192（唯一比 128 大的合法值），再大就越界成 254 被 `align` 拒绝（实测 `--halo 64` 被夹到 63 后立刻以 `INVALID_ARGUMENT` 退出）。想要更多上下文只能抬 `tile`，代价是每块平方级变慢，128 是这块 CPU 上的合适点。
+
+**接缝质量**（512x512 真实照片，`test_lake.png` 裁切）：whole 15.2 s、tiled 36.8 s / 16 块（2.30 s/块）；`ai_compare` 报 `354323 of 1048576 byte(s) differ`。这个数字不能直接当接缝误差读——它比的是 8 位字节。用 Python 直接跑 512 的整图再和 `denoise-result.ppm` 比：
+
+| 指标 | 值 |
+|---|---|
+| worst | **0.5 step** |
+| mean | **0.235 step** |
+| `> 1 step` 的像素 | **0** |
+| `≥ 0.5 step` 的像素 | 20 / 786 432 |
+
+也就是说分块与整图的差全在 8 位量化舍入以内，32 px halo 对 Swin-Conv 主干够用；`354323` 那个计数是两套 8 位输出的取整差异，不是接缝。
+
+**耗时与峰值**（1920x1080 输入、135 块，whole 不可能：1920 不在 64 网格上）：1.47 s/块、总 199 s、**分块峰值 422 MB**；512 整图那一遍峰值 1020 MB。`vram_mb = 1024` 因此留 2.4× 余量，而且这个权重**能**缩块续跑（画布可降到 128 = 64 + 2x32，仍在网格上），不像固定输入的 Real-ESRGAN 只能拒绝。
+
+**覆盖边界要说清**：`imageai_smoke` 现在只跑 `ops = superres` 的模型，对 `scunet-psnr` 会打印 `not an installed super-resolution model` 并按跳过处理——这不是失败，但也等于没测。所以这个权重的证据全部来自 `ai_compare`（上面两张表）。若以后把冒烟的比对扩到 1:1，还必须对 `align > 16` 的模型说清楚跳过：冒烟的接缝布局是 16 px 块 / 8 px halo、图只有 32x24，而 64 网格连一个合法画布都放不下（本轮试过按 align 反推布局，结论是角落画布必然落在网格外），硬套只会得到一条永远是 0 的空断言。
+
+`fetch_models.ps1` 与 `weights.yml` 都不需要改：清单里的 `url` 已经是 ModelScope 直链，`url_mirror` 暂时留空（没有 release 资产）；等许可确定、要发布成资产时，matrix 加一行 `scunet-psnr` + `license_file` 即可。

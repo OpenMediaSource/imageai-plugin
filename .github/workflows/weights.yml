@@ -92,6 +92,12 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # The pack job used to need no checkout - it only downloaded. It does now: a
+      # weight whose licence text lives in the repository (BSD-3-Clause) is copied from
+      # `model/`, so the tree has to be there.
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.exists == 'false'
+
       - name: Download the weight
         if: steps.check.outputs.exists == 'false'
         run: |

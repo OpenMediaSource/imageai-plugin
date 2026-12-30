@@ -1,0 +1,79 @@
+# Manual, draft-only cleanup of release leftovers.
+#
+# A draft release is invisible to anyone without a token and its assets are
+# unreachable, so a draft nobody finishes is pure debris. But the same call that
+# removes it - DELETE /releases/{id} - also removes a published release, so this
+# workflow refuses anything whose `draft` flag is not true, and it has no push,
+# tag or schedule trigger: a wrong automatic run here would be unrecoverable.
+#
+# Why a workflow and not the development machine: the GitHub connector exposes
+# read-only release calls (list/get), `gh` is not installed on that machine and
+# there is no token there, while the runner already carries `github.token`.
+#
+# Current leftover: `v0.2.3` (release id 501630492). An early release run created
+# it as a draft and never published it, so GitHub identifies it as `untagged-...`
+# and it cannot be published without inventing a tag. Run this workflow with
+# `501630492` to delete it; the `v0.2.3` git tag is a separate object and stays,
+# so a real release can still be cut from it later.
+name: Cleanup draft release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Draft release id, or its tag when the draft has one
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  delete-draft:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Look the release up and refuse a published one
+        id: inspect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          # Drafts only show up with a token, and `--slurp` keeps paginated pages
+          # as separate arrays; flatten them before matching.
+          gh api --paginate --slurp \
+            "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > pages.json
+          jq '[.[][]]' pages.json > releases.json
+          matches="$(jq -r --arg want "$RELEASE" \
+            '.[] | select((.id|tostring) == $want or (.tag_name // "") == $want)
+             | "\(.id) \(.draft) \(.tag_name // "-")"' releases.json)"
+          count="$(printf '%s' "$matches" | grep -c . || true)"
+          if [ "$count" -ne 1 ]; then
+            echo "::error::${count} releases match '${RELEASE}'; pass the numeric id of exactly one draft"
+            printf '%s\n' "$matches"
+            exit 1
+          fi
+          id="$(printf '%s' "$matches" | cut -d' ' -f1)"
+          draft="$(printf '%s' "$matches" | cut -d' ' -f2)"
+          tag="$(printf '%s' "$matches" | cut -d' ' -f3)"
+          {
+            echo "### release ${id}"
+            echo ""
+            echo "| id | tag | draft |"
+            echo "|---|---|---|"
+            echo "| ${id} | ${tag} | ${draft} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$draft" != "true" ]; then
+            echo "::error::release ${id} is published; this workflow only deletes drafts"
+            exit 1
+          fi
+          echo "id=${id}" >> "$GITHUB_OUTPUT"
+
+      - name: Delete the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ID: ${{ steps.inspect.outputs.id }}
+        run: |
+          set -euo pipefail
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${ID}"
+          echo "deleted draft release ${ID}" >> "$GITHUB_STEP_SUMMARY"

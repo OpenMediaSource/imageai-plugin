@@ -1191,10 +1191,12 @@ url = https://github.com/OpenMediaSource/imageai-plugin/releases/download/weight
 
 ```ini
 url = https://modelscope.cn/models/Xenova/swin2SR-classical-sr-x2-64/resolve/master/onnx/model.onnx
-url_mirror = https://github.com/OpenMediaSource/imageai-plugin/releases/download/weights-v1/weights-swin2sr-x2-1.0.0.zip
+url_mirror = https://github.com/OpenMediaSource/imageai-plugin/releases/download/weights-v2/weights-swin2sr-x2-1.0.0.zip
 ```
 
 理由：ModelScope 是实测可达的主源（本机 8 s 拿到 54 428 699 B，sha256 通过），且符合「权重来源 ModelScope → HuggingFace → GitHub release」的既有顺序；GitHub 资产作为我们自己发布的归档副本，供境外网络或离线归档使用。
+
+镜像从 `weights-v1` 改指 `weights-v2`（2026-12-30）：`weights-v2` 一次装齐两份权重（`weights-swin2sr-x2-1.0.0.zip` 与 `weights-real-esrgan-x4plus-1.0.0.zip`，均为非草稿、聚合在 `SHA256SUMS.txt` 里），能连 GitHub 的机器只需要一个 release 的资产清单；`weights-v1` 里的同名 zip 与 `weights-v2` 的那份**字节相同**（都是 45 351 858 B），所以镜像切换不影响 `sha256` 判据。`weights-v1` 不删、也不再被任何清单条目引用，按 §24.5「旧资产不删」保留为历史归档——历史清单里的 `url_mirror` 还指着它。
 
 已验证（本机）：
 
@@ -1257,3 +1259,16 @@ git filter-branch --force \
 两边峰值同量级（一次 224² 画布的会话代价），声明值留 45%–52% 余量：不要贴着实测值填，否则换一台机器上 ORT 的 arena 略大一点就变成 `OUT_OF_MEMORY`，而固定输入的权重连「缩块重试」这条退路都没有。Real-ESRGAN 由 2048 收紧到 1024，Swin2SR 的 1024 经测量证明够用、不改。
 
 尚未标定的：`denoise` 没有任何真实权重（`--op denoise` 只能走夹具），所以它的 `vram_mb` 仍是估计值。
+
+### 24.9 草稿 release 的收尾通道
+
+`v0.2.3`（release id `501630492`）是早期一次没跑完的 release 留下的草稿：`draft: true`、对外 404、GitHub 只给她一个占位标识 `untagged-e787041c8aa177f74038`，所以连「发布」都做不到——发布得先有个真 tag。它同时也不能从开发机删：连接器只给 `list`/`get`，开发机没有 `gh`、没有 token。
+
+所以在仓库里加了一条**只在手动触发时**运行的收尾通道 `.github/workflows/cleanup-draft-release.yml`：
+
+- 触发只有 `workflow_dispatch`（无 push / tag / schedule）：这条通道执行的 `DELETE /releases/{id}` 同样能删掉已发布的 release，自动跑错一次不可恢复；
+- 入参 `release` 收数字 id 或 tag，先用 `gh api --paginate --slurp` 拉全量 release（含草稿，runner 带 token），`jq` 用 id 或 `tag_name` 精确匹配，**必须恰好命中一条**，否则直接失败；
+- 命中后再检查 `draft`，不是草稿就 `::error::` 退出——不做「猜你想删哪个」；
+- 命中信息与删除结果都写进 job summary。
+
+用法：Actions → *Cleanup draft release* → *Run workflow*，`release` 填 `501630492`。删掉的只是这个 release 对象，`v0.2.3` 这个 git tag 是独立对象，会留着——将来要真发 0.2.3，照 §20.4 的流程从该 tag 出包即可（`release.yml` 的「release 已存在就跳过」守卫不会挡住它）。

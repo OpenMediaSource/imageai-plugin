@@ -10,11 +10,9 @@
 # read-only release calls (list/get), `gh` is not installed on that machine and
 # there is no token there, while the runner already carries `github.token`.
 #
-# Current leftover: `v0.2.3` (release id 501630492). An early release run created
-# it as a draft and never published it, so GitHub identifies it as `untagged-...`
-# and it cannot be published without inventing a tag. Run this workflow with
-# `501630492` to delete it; the `v0.2.3` git tag is a separate object and stays,
-# so a real release can still be cut from it later.
+# The `v0.2.3` draft (release id 501630492) was the reason this file was written; it
+# was deleted on 2026-12-30, so there is no known leftover right now. The workflow
+# stays because "a draft nobody finishes" is a recurring shape, not a one-off.
 name: Cleanup draft release
 
 on:

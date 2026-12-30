@@ -1,0 +1,114 @@
+# Manual, annotation-only archiving of a published release.
+#
+# GitHub has no archive flag on a release, and the strategy that actually holds is
+# boring: keep the release and its assets byte-for-byte (they are the rollback
+# target), and make its superseded status impossible to miss - a `[ARCHIVED]` title
+# prefix plus a banner at the top of the body. Editing either needs a
+# `contents: write` token; the development machine has no `gh` and no token, and the
+# connector's release calls are read-only, while a runner already carries
+# `github.token`. Hence a workflow with a manual trigger only.
+#
+# Deliberate limits:
+#   * a draft cannot be archived - it is not public and its assets are unreachable,
+#     so that call would look like it worked while changing nothing a reader sees;
+#   * the run is idempotent - a body that already starts with the banner is left
+#     untouched, so re-running is a no-op success instead of stacking banners;
+#   * nothing is deleted and no asset is touched. Removing a release would break
+#     every manifest mirror that points at it.
+#
+# First user: `weights-v1` (release id 503533540), which held only the swin2sr zip
+# before `weights-v2` carried every weight; `weights-v2`/`weights-v3` supersede it.
+name: Archive release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Published release tag, or its numeric id
+        required: true
+        type: string
+      superseded_by:
+        description: What replaces it, for the banner (free text)
+        required: false
+        type: string
+        default: the newer weights releases in this repository
+
+permissions:
+  contents: write
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Look the release up and refuse a draft
+        id: inspect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp \
+            "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > pages.json
+          jq '[.[][]]' pages.json > releases.json
+          matches="$(jq -r --arg want "$RELEASE" \
+            '.[] | select((.id|tostring) == $want or (.tag_name // "") == $want)
+             | "\(.id) \(.draft) \(.tag_name // "-")"' releases.json)"
+          count="$(printf '%s' "$matches" | grep -c . || true)"
+          if [ "$count" -ne 1 ]; then
+            echo "::error::${count} releases match '${RELEASE}'; pass the tag or id of exactly one release"
+            printf '%s\n' "$matches"
+            exit 1
+          fi
+          id="$(printf '%s' "$matches" | cut -d' ' -f1)"
+          draft="$(printf '%s' "$matches" | cut -d' ' -f2)"
+          tag="$(printf '%s' "$matches" | cut -d' ' -f3)"
+          if [ "$draft" != "false" ]; then
+            echo "::error::release ${id} is a draft; only published releases can be archived"
+            exit 1
+          fi
+          if [ "$tag" = "-" ]; then
+            echo "::error::release ${id} has no tag; there is nothing to annotate"
+            exit 1
+          fi
+          {
+            echo "### release ${id} (${tag})"
+            echo ""
+            echo "| id | tag | draft |"
+            echo "|---|---|---|"
+            echo "| ${id} | ${tag} | ${draft} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "id=${id}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Put the archived banner on the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ID: ${{ steps.inspect.outputs.id }}
+          TAG: ${{ steps.inspect.outputs.tag }}
+          SUPERSEDED_BY: ${{ inputs.superseded_by }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/releases/${ID}" > release.json
+          name="$(jq -r '.name // ""' release.json)"
+          jq -r '.body // ""' release.json > old-body.md
+          if grep -qF '> **Archived.**' old-body.md; then
+            echo "release ${ID} already carries the banner; nothing to change" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if printf '%s\n' "$name" | grep -qF '[ARCHIVED]'; then
+            title="$name"
+          else
+            title="[ARCHIVED] ${TAG}"
+          fi
+          {
+            printf '> **Archived.** Superseded by %s.\n' "$SUPERSEDED_BY"
+            printf '> Kept as published, with its assets untouched, so an older manifest can\n'
+            printf '> still be rolled back onto it; do not point a new mirror here.\n'
+            printf '\n'
+            cat old-body.md
+          } > new-body.md
+          gh release edit "$TAG" --title "$title" --notes-file new-body.md
+          {
+            echo ""
+            echo "archived: title = \`${title}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -988,11 +988,11 @@ void TestBudgetedTile()
     config.max_vram_mb = 4096;
     CHECK(ImageAI::BudgetedTileLimit(config, *fixture) == 0);
 
-    // A quarter of the budget: 128 * sqrt(128 MB / 512 MB) = 64, less the few
-    // kilobytes the weight file costs.
+    // A quarter of the budget: the estimate is declared at the padded canvas the
+    // tile runs at (128 + 2 * 16 = 160), so a quarter buys 160 * sqrt(1/4) = 80.
     config.max_vram_mb = 128;
     const int quarter = ImageAI::BudgetedTileLimit(config, *fixture);
-    CHECK(quarter >= 60 && quarter <= 64);
+    CHECK(quarter >= 76 && quarter <= 80);
 
     // A manifest that declares no estimate leaves every request alone: this is what
     // keeps the shipped fixtures (vram_mb = 0) and real manifest-less trees working.
@@ -1008,15 +1008,18 @@ void TestBudgetedTile()
     config.max_vram_mb = 128;
     CHECK(ImageAI::BudgetedTileLimit(config, unresolved) >= 60);
 
-    // The refusal happens before a buffer is allocated and names the largest tile
-    // that would fit, because a caller has no other way to learn the number. An
-    // 8x8 tile clamps its halo to 3 px, so the padded footprint is 14x14 while a
-    // 4 MB budget sustains only 11x11 (128 * sqrt(4 MB / 512 MB)).
-    config.max_vram_mb = 4;
+    // The refusal happens before a buffer is allocated and names the largest canvas
+    // that would fit, because a caller has no other way to learn the number. An 8x8
+    // tile clamps its halo to 3 px, so the padded footprint is 14x14 while a 3 MB
+    // budget sustains only 12x12 (160 * sqrt(3 MB / 512 MB)).
+    config.max_vram_mb = 3;
     config.scale = 4;
     config.overlap = 16;
     std::vector<uint8_t> input(8 * 8 * 4, 90);
-    std::vector<uint8_t> output(8 * 4 * 8 * 4, 0);
+    // The buffer has to hold the *scaled* result: a successful 4x run writes 32
+    // rows of 32 pixels, and sizing it for the 8x8 interior used to overflow the
+    // heap right after the run it was checking.
+    std::vector<uint8_t> output(static_cast<std::size_t>(8 * 4) * (8 * 4 * 4), 0);
     error.clear();
     CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, config, *fixture, backend,
         input.data(), 8, 8, 8 * 4, output.data(), 8 * 4 * 4, error) ==
@@ -1030,6 +1033,140 @@ void TestBudgetedTile()
     error.clear();
     CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, config, *fixture, backend,
         input.data(), 8, 8, 8 * 4, output.data(), 8 * 4 * 4, error) == IVP_STATUS_OK);
+}
+
+// A backend that reports a frozen input size and nothing else, so the fixed-canvas
+// branch of FittedTile is reachable without an inference engine: that branch is
+// the one that must not hand back a smaller tile, because the canvas is what the
+// engine will accept, not the interior.
+class FixedInputBackend final : public ImageAI::AiBackend
+{
+public:
+    explicit FixedInputBackend(int side) : side_(side) {}
+
+    IvpStatus Run(const ImageAI::TileRequest& request, std::string& error) override
+    {
+        if (request.in == nullptr || request.out == nullptr || request.scale < 1)
+        {
+            error = "bad tile";
+            return IVP_STATUS_INVALID_ARGUMENT;
+        }
+        for (int y = 0; y < request.outHeight; ++y)
+        {
+            for (int x = 0; x < request.outWidth; ++x)
+            {
+                const uint8_t* source = request.in +
+                    static_cast<std::size_t>(y / request.scale) * request.inStride +
+                    static_cast<std::size_t>(x / request.scale) * 4;
+                std::memcpy(request.out + static_cast<std::size_t>(y) * request.outStride +
+                        static_cast<std::size_t>(x) * 4, source, 4);
+            }
+        }
+        return IVP_STATUS_OK;
+    }
+
+    void Reset() override {}
+
+    uint32_t SupportedBackends() const override { return 1u << IVP_AI_BACKEND_CPU; }
+
+    void InputSize(const ImageAI::TileRequest&, int& width, int& height) override
+    {
+        width = side_;
+        height = side_;
+    }
+
+private:
+    int side_;
+};
+
+// The host side of the budget: `RunTile` refuses a tile and names the largest that
+// fits, and FittedTile is that number applied. The cases below are the ones where
+// there is a number to give and the ones where there is not - a fixed canvas, a
+// minimum tile, a halo that alone overruns.
+void TestFittedTile()
+{
+    NearestBackend backend;
+    ImageAI::ModelRegistry registry;
+    std::string error;
+    CHECK(registry.LoadFromDirectory(MakeFixture(true).u8string(), error));
+    const ImageAI::ModelSpec* fixture = registry.Find("real-esrgan-x4");
+    CHECK(fixture != nullptr);
+    if (fixture == nullptr)
+        return;
+
+    IvpAiConfig config{};
+    config.struct_size = sizeof(IvpAiConfig);
+    config.enabled = 1;
+    config.overlap = 0;  // the halo is the plugin's to derive, as the tool leaves it
+    std::string note;
+
+    // No budget: nothing to answer, the caller's plan stands.
+    config.max_vram_mb = 0;
+    CHECK(ImageAI::FittedTile(config, *fixture, backend, 128, note) == 0);
+
+    // 512 MB carries the declared 160x160 canvas (tile 128, halo 16): the tile the
+    // caller asked for is the tile it runs.
+    config.max_vram_mb = 512;
+    note.clear();
+    CHECK(ImageAI::FittedTile(config, *fixture, backend, 128, note) == 0);
+    CHECK(note.empty());
+
+    // A quarter of the estimate halves the side: the budget sustains an 80x80 canvas,
+    // so the answer is that canvas minus the halo it needs, and RunTile then accepts
+    // it - the two halves of the host's check-then-shrink pair.
+    config.max_vram_mb = 128;
+    note.clear();
+    const int fitted = ImageAI::FittedTile(config, *fixture, backend, 128, note);
+    CHECK(fitted > 0);
+    CHECK(note.find("shrinks") != std::string::npos);
+    if (fitted > 0)
+    {
+        uint32_t halo = 0;
+        std::string why;
+        CHECK(ImageAI::ResolveHalo(config, *fixture, backend, fitted, fitted, halo, why) ==
+            IVP_STATUS_OK);
+        CHECK(fitted + static_cast<int>(halo) * 2 <= 80);
+
+        std::vector<uint8_t> input(static_cast<std::size_t>(fitted) * fitted * 4, 90);
+        std::vector<uint8_t> output(
+            static_cast<std::size_t>(fitted) * 4 * fitted * 4 * 4, 0);
+        why.clear();
+        CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, config, *fixture, backend,
+            input.data(), fitted, fitted, fitted * 4, output.data(), fitted * 4 * 4,
+            why) == IVP_STATUS_OK);
+    }
+
+    // A fixed 224 canvas cannot shrink: every smaller tile pads back out to 224, so
+    // the honest answer is "no tile", and the note says which canvas is too big.
+    FixedInputBackend fixedBackend(224);
+    ImageAI::ModelSpec fixed = *fixture;
+    fixed.tileSize = 200;
+    fixed.overlap = 12;
+    fixed.minWidth = 0;
+    fixed.maxWidth = 0;
+    fixed.minHeight = 0;
+    fixed.maxHeight = 0;
+    config.max_vram_mb = 64;
+    note.clear();
+    CHECK(ImageAI::FittedTile(config, fixed, fixedBackend, 200, note) == 0);
+    CHECK(note.find("fixed") != std::string::npos);
+
+    // A minimum tile above what the budget allows has nowhere to shrink to either.
+    ImageAI::ModelSpec floored = *fixture;
+    floored.minWidth = 224;
+    floored.minHeight = 224;
+    config.max_vram_mb = 128;
+    note.clear();
+    CHECK(ImageAI::FittedTile(config, floored, backend, 512, note) == 0);
+    CHECK(note.find("minimum") != std::string::npos);
+
+    // An unusable plan is left to the run to explain: the note carries the halo
+    // error rather than a shrink nobody can execute.
+    ImageAI::ModelSpec broken = *fixture;
+    IvpAiConfig named = config;
+    named.overlap = 999;  // cannot be reached at any tile this budget sustains
+    note.clear();
+    CHECK(ImageAI::FittedTile(named, broken, backend, 8, note) == 0);
 }
 
 } // namespace
@@ -1047,6 +1184,7 @@ int main()
     TestOrtDenoise();
     TestFixedShapeHalo();
     TestBudgetedTile();
+    TestFittedTile();
 
     if (g_failures != 0)
     {

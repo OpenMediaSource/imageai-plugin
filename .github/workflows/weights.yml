@@ -87,6 +87,10 @@ jobs:
             bytes: "91264256"
             sha256: b0f8c12f1575bb49e39a85924152f1c6d4b527a4aae0432c9e5c7397123465e3
             url: https://modelscope.cn/models/deepghs/image_restoration/resolve/master/SCUNet-PSNR.onnx
+            # Same file, different network: huggingface is unreachable from the
+            # development machine but is the natural source for a GitHub runner, which
+            # is where modelscope answered slowly enough to time out on the first try.
+            url_alt: https://huggingface.co/deepghs/image_restoration/resolve/main/SCUNet-PSNR.onnx
             license_file: model/LICENSE-scunet.txt
     steps:
       # A tag can move without the weights changing - the 2026-12-30 history rewrite
@@ -111,10 +115,36 @@ jobs:
       - uses: actions/checkout@v4
         if: steps.check.outputs.exists == 'false'
 
+      # Sources are tried in order and the first whole file wins; the sha256 check
+      # below is what decides whether it was really the weight. A source can be fine
+      # from one network and fail from another - weights-v3's first attempt died here
+      # on the 91 MB SCUNet download from modelscope while the other two went through,
+      # so a single `curl -f` is not enough of a plan. `--retry-all-errors` covers
+      # mid-transfer resets, the UA covers hosts that dislike an empty one, and the
+      # printed http/size makes the next failure diagnosable from the log.
       - name: Download the weight
         if: steps.check.outputs.exists == 'false'
         run: |
-          curl -fL --retry 3 --retry-delay 5 -o "${{ matrix.file }}" "${{ matrix.url }}"
+          set -eu
+          fetch() {
+            echo "GET $1"
+            if curl -fL --retry 3 --retry-delay 5 --retry-all-errors \
+                --connect-timeout 30 --max-time 1200 \
+                -A "imageai-plugin weights workflow" \
+                -w 'http=%{http_code} bytes=%{size_download}\n' \
+                -o "${{ matrix.file }}" "$1"; then
+              return 0
+            fi
+            echo "::warning::$1 did not serve ${{ matrix.file }} (curl exit $?)"
+            rm -f "${{ matrix.file }}"
+            return 1
+          }
+          fetch "${{ matrix.url }}" && exit 0
+          if [ -n "${{ matrix.url_alt }}" ]; then
+            fetch "${{ matrix.url_alt }}" && exit 0
+          fi
+          echo "::error::no source served ${{ matrix.file }}"
+          exit 1
 
       - name: Verify size and sha256
         if: steps.check.outputs.exists == 'false'

@@ -19,6 +19,9 @@
 # One tag per revision of the *set* of weights, not per plugin version: the plugin
 # release ships code, this one ships weights, and a new weight does not force a new
 # plugin build.
+#
+# The release is published, not a draft: a draft's assets are unreachable without a
+# token, and the manifest in the repository points its `url` at this release.
 name: Weights
 
 on:
@@ -132,9 +135,12 @@ jobs:
           sha256sum "${expected[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      # Draft on purpose, same reason as the plugin release: the maintainer reads the
-      # notes (which weight, which hash, where it came from) before publishing.
-      - name: Create draft release
+      # Published, not draft - unlike the plugin release. A committed manifest points
+      # `url` at this release, and a draft's assets answer 404 to anyone without a
+      # token, so a draft would ship a manifest that cannot be fetched. The download
+      # was verified against the pinned size and sha256 before it was packed, which is
+      # what makes publishing without a human look acceptable here.
+      - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -143,7 +149,6 @@ jobs:
             --title "imageai-plugin weights ${WEIGHTS_TAG}" \
             --notes "模型权重（不属于插件代码，故不在仓库里）。每个 zip 内含权重文件与其许可正文；清单 \`models.conf\` 的 \`url\` 指向本页资产、\`sha256\` 是**权重文件**的哈希（不是 zip 的）。官方拉取方式：\`pwsh tools/fetch_models.ps1\`。" \
             --generate-notes \
-            --draft \
             dist/*.zip dist/*.sha256 dist/SHA256SUMS.txt
 
   # Same reasoning as the plugin release: this repository is driven through an API

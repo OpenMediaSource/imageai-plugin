@@ -10,21 +10,27 @@
 |---|---|
 | 形态 | 独立插件仓库，产物 `imageai_plugin.dll` / `libimageai_plugin.so`，由 `ivplugin-host` 沙箱承载 |
 | 通信 | 现有 wire protocol v1 + `wire_ext.h`（共享 arena、streamed outputs），不新增帧类型 |
-| 依赖 | ONNX Runtime（CPU / DirectML / CoreML）；ARM64 另备 ncnn Vulkan 路径 |
-| 权重 | 不进本仓库源码树，随本仓库 release 包分发到 `<app>/plugins/imageai/models/` |
+| 平台 | 只支持 Windows 与 Linux，各 x64 / arm64 两个架构；macOS 不在矩阵内（§25） |
+| 依赖 | ONNX Runtime：CPU EP 是四平台基线；DirectML 仅 Windows x64 可选。没有 CoreML / ncnn 路径 |
+| 权重 | 不进本仓库源码树，由本仓库 release 资产分发，`tools/fetch_models.ps1` 落到 `<app>/plugins/imageai/models/` |
 | 许可 | 本仓库与 `imagegl-plugin` 保持一致（GPL-3.0 + 独立签发）；**权重许可逐模型核对** |
 | 与 ImageViewer 的关系 | ImageViewer 只加 job / 面板 / 门控；绿色包不含本插件，`cmake/package.cmake` 不得回填插件拷贝 |
 
 ## 2. 能力范围
 
-| 阶段 | 能力 | 模型候选 | 权重许可 | 说明 |
+**只有三个算子**（2026-12-31 收口，见 §25）：超分、去噪、修复。SDK 里其余预留的
+`IVP_OP_AI_*` 一律不实现——能力位不声明，调用回 `IVP_STATUS_UNSUPPORTED`。
+
+| 算子 | opcode | 模型候选 | 权重许可 | 说明 |
 |---|---|---|---|---|
-| P0 | AI 超分 2× / 4× | Real-ESRGAN、Real-CUGAN | BSD-3-Clause、MIT | 与 Anime4K 超分并列，由用户选后端 |
-| P0 | AI 去噪 / 轻量修复 | SCUNet、NAFNet | 逐个核对 | 输入输出同尺寸，最适合验证链路 |
-| P1 | 抠图（alpha / 去背） | BiRefNet、RMBG 系列 | MIT、**RMBG-1.4 为 CC BY-NC，禁止商用** | 输出 RGBA，alpha 单独一路 |
-| P1 | 物体擦除 / 去路人（inpaint） | LaMa | Apache-2.0 | 需要 mask 输入 |
-| P2 | 语义分割 / 主体框选 | SAM ViT-B | Apache-2.0 | 权重较大，会话常驻 |
-| P2 | 打标 / OCR | Florence-2、PaddleOCR | MIT、Apache-2.0 | 文本结果走 `IVP_FORMAT_BYTES` |
+| AI 超分 2× / 4× | `IVP_OP_AI_SUPERRES` = 11 | Real-ESRGAN（4×）、Swin2SR（2×）、Real-CUGAN | BSD-3-Clause、Apache-2.0、MIT | 已装两个真实权重；与 Anime4K 超分并列，由用户选后端 |
+| AI 去噪 | `IVP_OP_AI_DENOISE` = 13 | SCUNet-PSNR（1:1）、NAFNet | Apache-2.0、逐个核对 | 输入输出同尺寸；接缝与幅度口径见 §24.14 |
+| AI 修复 | `IVP_OP_AI_RESTORE` = 12 | 同族但按修复目标训练/导出的权重（SCUNet color、NAFNet-deblock 类） | 逐个核对 | 也是 1:1 输出，代码路径与去噪相同；差别只在权重与质量基线 |
+
+不在范围、仅保留 opcode 占位（调用一律 `UNSUPPORTED`）：`IVP_OP_AI_MATTING` = 14、
+`IVP_OP_AI_INPAINT` = 15、`IVP_OP_AI_SEGMENT` = 16、`IVP_OP_AI_CAPTION` = 17。理由见 §25.2：
+它们各自要新的输入通道（mask）、多路输出（alpha 单独一路）或文本 blob，宿主还要配套的
+mask 编辑与结果通道，成本与"图像工具三件套"的收益不成比例。
 
 首版**不做** VLM/LLM 描述类能力：权重与显存需求和"图像工具"形态不匹配，收益难以量化。
 
@@ -40,10 +46,10 @@ UI 上真正选择"AI 后端"。
 IVP_OP_AI_SUPERRES   = 11
 IVP_OP_AI_RESTORE    = 12
 IVP_OP_AI_DENOISE    = 13
-IVP_OP_AI_MATTING    = 14   /* P1 */
-IVP_OP_AI_INPAINT    = 15   /* P1 */
-IVP_OP_AI_SEGMENT    = 16   /* P2 */
-IVP_OP_AI_CAPTION    = 17   /* P2 */
+IVP_OP_AI_MATTING    = 14   /* reserved：不实现，§25.2 */
+IVP_OP_AI_INPAINT    = 15   /* reserved */
+IVP_OP_AI_SEGMENT    = 16   /* reserved */
+IVP_OP_AI_CAPTION    = 17   /* reserved */
 IVP_OP_QUERY_MODELS  = 18   /* query-class，照 IVP_OP_QUERY_PERF 的做法 */
 ```
 
@@ -59,8 +65,8 @@ enum
     IVP_BACKEND_AI_AUTO = 0,   /* 插件自选 */
     IVP_BACKEND_AI_CPU  = 1,   /* ORT CPU EP */
     IVP_BACKEND_AI_DML  = 2,   /* ORT DirectML EP（Windows） */
-    IVP_BACKEND_AI_CORE_ML = 3,/* ORT CoreML EP（macOS） */
-    IVP_BACKEND_AI_VULKAN  = 4 /* ncnn Vulkan（ARM64 / Glenfly） */
+    IVP_BACKEND_AI_CORE_ML = 3,/* 预留：macOS 不在矩阵内（§25），回 UNSUPPORTED */
+    IVP_BACKEND_AI_VULKAN  = 4 /* 预留：ncnn 备路径不排期，回 UNSUPPORTED */
 };
 
 enum { IVP_AI_PRECISION_AUTO = 0, IVP_AI_PRECISION_FP32 = 1, IVP_AI_PRECISION_FP16 = 2 };
@@ -110,26 +116,26 @@ SDK 发次版本（当前各仓库 pin `sdk-v1.4.0`，本方案落到 `sdk-v1.5.
 - 十亿像素级输入走 `imageloader` 的 `IVP_LOAD_READ_VIEW` 语义按需取 tile，整图不驻留。
 
 需要插件内部整图上下文的算子（分割、打标）例外：由插件自己分块，宿主只发一次调用。
+这条规则现在没有适用对象（两个算子已出范围，§25），保留是为了将来真有整图算子时不再重新讨论。
 
 ## 5. 推理后端
 
 | 后端 | 覆盖 | 备注 |
 |---|---|---|
-| ORT + CPU EP | 全平台 | 必备兜底，六种绿色包都能跑 |
-| ORT + DirectML EP | Windows x64（D3D12 → Glenfly） | P0 主力 GPU 路径 |
-| ORT + CoreML EP | macOS arm64 / x64 | 与 mac 打包一起做 |
-| ncnn Vulkan | Windows ARM64、Linux ARM64 | ORT 在 Win ARM64 EP 支持弱，Glenfly 目标机走这条 |
-| TensorRT | 可选 | 有 NVIDIA 客户再加，不进主线 |
+| ORT + CPU EP | 四个目标平台（Win/Linux × x64/arm64） | 唯一基线；ARM64 上也是唯一可用路径 |
+| ORT + DirectML EP | 仅 Windows x64 | 可选加速；真实权重实测口径见 §14.4 / §24.13，声明前必须测过 |
+| CoreML / ncnn Vulkan / TensorRT | **不在矩阵内**（§25） | CoreML 属 macOS，已出范围；ncnn Vulkan 仅作为 ARM64 实测不可用时的备选，不排期；TensorRT 无需求 |
 
-模型格式以 **ONNX 为单一真源**，ncnn 由脚本离线转换，避免两套权重漂移。ORT 运行库
-与模型一并由本仓库 release 分发，ImageViewer 绿色包体积不受影响。
+模型格式以 **ONNX 为单一真源**；既然只有 ORT 一条路径，就不引入 ncnn 的离线转换，避免两套
+权重漂移。ORT 运行库由各平台的包携带（win-x64 入库，其余构建期取用，§25.3）。
 
 ## 6. 权重分发与许可
 
-- 权重不进 ImageViewer 仓库、不进 ImageViewer 绿色包；本仓库 release 产出
-  `imageai-plugin-<arch>-<version>.zip`，内含 `imageai_plugin`、ORT 运行库、`models/`。
-- 每个模型目录一份 `manifest.json`：`id`、模型版本、scale、输入约束、字节数、
-  `sha256`、`license`、来源 URL。
+- 权重不进 ImageViewer 仓库、不进 ImageViewer 绿色包，也**不进插件包**（§24 的 B 通道）：
+  `release.yml` 产 `imageai-plugin-<platform>-<version>.zip`，内含 `imageai_plugin` 与该平台的
+  ORT 运行库，不含权重；权重单独由 `weights.yml` 发 `weights-<id>-<version>.zip`。
+- 清单是 `model/models.conf` 一份 INI（不用每模型的 `manifest.json`，理由见 §11 偏差 1）：
+  每个 `[id]` 写 `ops`、`scale`、`tile`、`overlap`、`vram_mb`、`sha256`、`license`、`url`/`url_mirror`。
 - 完整性校验用 sha256；需要签名时复用 licchk 机制（公钥开源侧、私钥在私有签发仓库）。
 - 体积过百 MB 的模型支持按需下载，下载器放 App 侧（沙箱不碰网络），落到
   `<app>/plugins/imageai/models/` 后再交给插件。
@@ -163,19 +169,33 @@ SDK 发次版本（当前各仓库 pin `sdk-v1.4.0`，本方案落到 `sdk-v1.5.
 
 ## 9. 阶段计划与验收
 
+按 §25 的平台矩阵（Windows x64/arm64、Linux x64/arm64）重排。阶段不再按"能力扩展"划分，
+而是"能力收口 → 平台落地 → 交付与质量"——能力已经只有三个算子，剩下的风险全在能不能在
+四个平台上各自跑起来。
+
 | 阶段 | 内容 | 验收标准 |
 |---|---|---|
-| P0 | 超分 + 去噪；ORT CPU/DML；宿主分块；模型清单查询；插件菜单展示 | 链路通、可取消、百万像素图不爆内存、App 侧无推理依赖 |
-| P1 | 抠图 + inpaint；共享 arena 全通；FP16；显存自适应 tile；批量 AI 模式（`batch_ai.cpp`）；复用 `perf_registry` 出性能 | 千兆像素输入按 tile 处理成功、显存预算生效、性能可观测 |
-| P2 | 分割 / 打标 / OCR；ncnn Vulkan 补 ARM64；模型按需下载 | Win/Linux ARM64 可用、模型下载与校验闭环 |
+| P0 能力收口 | 超分 / 去噪 / 修复三条链路；ORT CPU 基线；宿主分块与取消；清单查询；预留 opcode 显式拒绝 | 三算子都能在 `ai_compare` 出质量数字；14–17 回 `UNSUPPORTED` 且能力位为 0；App 侧无推理依赖 |
+| P1 平台矩阵 | Win x64 已有；补 Linux x64 打包、Win arm64、Linux arm64；arm64/linux 运行库的取用与打包；CI 四平台构建+测试；release 四包 | 四个平台各自 configure/build/ctest 通过；每个包能加载自己那份引擎；ARM64 上至少一条真实权重跑通并留下数字 |
+| P2 交付与质量 | 修复权重的质量基线；模型按需下载；Gitee 镜像资产 | 修复有 PSNR/SSIM 基线；下载与 `sha256` 闭环；镜像可用 |
+
+明确不做（§25）：抠图 / inpaint / 分割 / 打标；ncnn Vulkan 备路径（Linux arm64 先走 ORT
+CPU EP，只在实测不可用时才回到备选，暂不排期）；macOS。
 
 ## 10. 主要风险
 
-- **显存与超大输出**：靠 tile 上限 + 显存预算驱逐 + 输出尺寸拒绝策略兜底。
-- **Win ARM64 后端缺失**：先在目标机（Glenfly Arise2050 ARM64）实测 ORT EP，不可用
-  立即切 ncnn Vulkan，避免把 ARM64 拖到 P2 才发现。
-- **模型许可与商用冲突**：选型前先过许可表，NC 权重一律外挂。
-- **主观质量争议**：所有算子都必须能在 `COMPARE` 里 A/B，否则不进入 P0。
+- **显存与超大输出**：靠 tile 上限 + 显存预算驱逐 + 输出尺寸拒绝策略兜底（§22 已落地）。
+- **ARM64 只有 CPU EP**：DirectML 只存在于 Windows x64，CoreML 只属于 macOS（已出矩阵），
+  ARM64 上没有可用的 GPU EP。所以 ARM64 的性能上限就是 CPU 核数与线程数，验收口径是
+  "跑得通、数字可复现"，不是"比 x64 快"。
+- **运行库体积**：仓库现在只入库了 win-x64 的 CPU/DML 两棵树（43.8 MB）。再多三棵（linux-x64、
+  win-arm64、linux-arm64）会把历史推到百兆级，所以 linux 与 arm64 的运行库按 §25.3 走
+  "构建期取用 + release 资产"，不整棵入库。
+- **修复与去噪口径会混**：两者都是 1:1、代码路径相同，若共用同一权重同一基线，"修复"就
+  没有独立含义。区分只能靠权重的训练目标与各自的质量数字——§24.14 的 `--max-step` /
+  `--inset` 只保证"没变差"，不保证"变好了"。
+- **主观质量争议**：所有算子都必须能在 `COMPARE` 里 A/B，否则不进入能力位。
+- **模型许可与商用冲突**：选型前先过许可表；不许商用的权重一律外挂、不随包。
 
 ## 11. 实现现状
 
@@ -1110,7 +1130,9 @@ Input shape:{1,180,10816}, requested shape:{1,180,99,99}
 ### 23.7 这一节还没做的事
 
 - Apache-2.0 许可正文没取到（GitHub raw 的 SSL 失败、ModelScope 该仓库文件列表里没有 LICENSE 文件），要入库权重得先补 `model/LICENSE-swin2sr.txt`。权重现在走 release 资产（§24.7），所以这条只影响「随包分发许可正文」。
-- `vram_mb` 的标定见 §24.8（只跑 tiled 的峰值）。## 24. 权重分发策略：仓库只留一个参考权重，其余走 release 资产
+- `vram_mb` 的标定见 §24.8（只跑 tiled 的峰值）。
+
+## 24. 权重分发策略：仓库只留一个参考权重，其余走 release 资产
 
 §23 把 Swin2SR 量完之后，权重放哪就成了必须定的事：67 MB 的 Real-ESRGAN 已经在仓库里，仓库 `git count-objects -vH` 报 `size: 79.99 MiB`，再加一条 51.9 MiB 就过百兆。这一节定规则。
 
@@ -1373,6 +1395,10 @@ GitHub 的 release 没有 archive 标志。归档的实际含义只有两条：*
 
 用法：Actions → *Archive release* → *Run workflow*，`release` 填 `weights-v1`（id `503533540`）。`weights-v1` 只有 swin2sr 一个资产，`weights-v2` 起两个权重齐全，`weights-v3` 再加 SCUNet——两代之后它就是纯回滚点。
 
+**第一次运行失败了两次，原因各不相同**（2026-12-30）：第一次传入 `v0.2.3`，那是已被删掉的草稿，0 条命中——工作流按设计拒绝，没有毛病，只是没告诉人「有哪些 tag 可用」；第二次命中了 `weights-v1`，却倒在第二步，而 release 的 `name`/`body` 事后查还是原样（`updated_at` 没动），说明 PATCH 根本没发出去。
+真正的原因是没有 checkout：这个 job 从不取仓库，工作区里没有 git remote，而 `gh release edit <tag>` 需要自己推断仓库，于是它在发请求之前就失败了。同一个文件第一步里的 `gh api "repos/${GITHUB_REPOSITORY}/..."` 因为写死了完整路径，反倒一直正常——这也解释了为什么 cleanup-draft-release 那条通道从没出过这个问题。日志要 token 才读得到，所以当时看不到那句原因，只有一句「exit code 1」。
+改法有两层：所有调用都走 `gh api` 的完整路径，正文用 `jq -n --rawfile` 生成 JSON 交给 `gh api --input`（顺便去掉 `--notes-file` 的多行引号风险）；两步都补 `GH_REPO: ${github.repository}`，让以后任何需要推断仓库的 `gh` 命令也有落点。另外 PATCH 失败时把 stderr 压成一行 `::error::` 注记——run 日志要 token，注记用匿名 API 就能读到，这样一个看不见的失败下一次能自己说明原因；0 命中的注记也改成附带「已发布的 tag 列表」。
+
 ### 24.13 SCUNet 的 DirectML：是进程崩，不是「打不开的路」
 
 想给 `[scunet-psnr]` 声明 `backends = cpu,dml` 之前先量了一遍（`build-win-x64-dml`，ORT 1.20.1 + DirectML 1.15.2 的既有组合）：
@@ -1415,8 +1441,64 @@ summary  : 3 row(s), 0 failure(s)
 
 这张表的价值在于「一张表看全部接缝」现在带幅度：`8` 和 `12` 是可比的数，而原来的 `differs` 只能说明「不逐字节相同」——对任何一个 1:1 权重都成立，等于没说。
 
-**第一次运行失败了两次，原因各不相同**（2026-12-30）：第一次传入 `v0.2.3`，那是已被删掉的草稿，0 条命中——工作流按设计拒绝，没有毛病，只是没告诉人「有哪些 tag 可用」；第二次命中了 `weights-v1`，却倒在第二步，而 release 的 `name`/`body` 事后查还是原样（`updated_at` 没动），说明 PATCH 根本没发出去。
+## 25. 能力与平台收口：只做超分 / 去噪 / 修复，只发 Windows 与 Linux 的 x64 / arm64
 
-真正的原因是没有 checkout：这个 job 从不取仓库，工作区里没有 git remote，而 `gh release edit <tag>` 需要自己推断仓库，于是它在发请求之前就失败了。同一个文件第一步里的 `gh api "repos/${GITHUB_REPOSITORY}/..."` 因为写死了完整路径，反倒一直正常——这也解释了为什么 cleanup-draft-release 那条通道从没出过这个问题。日志要 token 才读得到，所以当时看不到那句原因，只有一句「exit code 1」。
+（2026-12-31）需求侧把范围定死了：插件只提供三个算子（超分、去噪、修复），平台只要求
+Windows 与 Linux 各两个架构。这一节把此前按 P0/P1/P2 铺开的能力表收窄，并记下为什么其余
+部分不做——省掉的是「要不要做」的反复，不是功能。
 
-改法有两层：所有调用都走 `gh api` 的完整路径，正文用 `jq -n --rawfile` 生成 JSON 交给 `gh api --input`（顺便去掉 `--notes-file` 的多行引号风险）；两步都补 `GH_REPO: ${github.repository}`，让以后任何需要推断仓库的 `gh` 命令也有落点。另外 PATCH 失败时把 stderr 压成一行 `::error::` 注记——run 日志要 token，注记用匿名 API 就能读到，这样一个看不见的失败下一次能自己说明原因；0 命中的注记也改成附带「已发布的 tag 列表」。
+### 25.1 收窄后的矩阵
+
+| 维度 | 保留 | 移除 |
+|---|---|---|
+| 算子 | `AI_SUPERRES`、`AI_DENOISE`、`AI_RESTORE` | `AI_MATTING`、`AI_INPAINT`、`AI_SEGMENT`、`AI_CAPTION` |
+| 平台 | Windows x64、Windows arm64、Linux x64、Linux arm64 | macOS（连编译门一起撤） |
+| 后端 | ORT CPU EP（四平台基线）；DirectML 仅 Windows x64（实测口径见 §24.13） | CoreML；ncnn Vulkan（只作为 Linux arm64 实测不可用时的备选，不排期） |
+| SDK | 1.5.0 现状就够（opcode 11/12/13 已在） | 不再需要升 1.6.0：抠图的 alpha 通道与文本输出没有需求 |
+
+### 25.2 为什么砍掉抠图 / inpaint / 分割 / 打标
+
+这四类不是「难」，是**成本落在宿主侧而不是插件侧**：
+
+| 能力 | 缺的东西 | 代价 |
+|---|---|---|
+| 抠图 | 输出要 RGBA + alpha 单独一路，`IVP_FORMAT_*` 与 arena 的尺寸约定都要扩 | 宿主得加 alpha 结果通道与合成 UI，SDK 要升版本 |
+| inpaint | 需要 mask 输入（第三块 buffer） | 宿主得做 mask 编辑（笔刷、前景/背景），这是另一个 App 的量 |
+| 分割 / 打标 | 结果不是像素而是框或文本，走 `IVP_FORMAT_BYTES` | 宿主得加结果列表 UI 与导出，且与「图像工具」的操作模型不同 |
+
+三个保留算子的共同点是**同一形状**：一张 RGBA 进、一张 RGBA 出，scale 已知。整条链路
+（padding、裁边、halo、显存预算、接缝容差、A/B 对比）在这个形状上已经验证过；引入 mask 或
+多路输出等于重做一遍，而用户在 ImageViewer 里的实际诉求是「把这张图放大 / 弄干净 / 修一修」。
+
+opcode 数字保留不删：将来真要做，协议不用改，`reserved` 只是「现在不实现」，能力位也不声明，
+调用方拿到的是 `IVP_STATUS_UNSUPPORTED` 而不是一个莫名失败。
+
+### 25.3 平台矩阵怎么落地
+
+| 平台 | 现状 | 要补 | 运行库来源 |
+|---|---|---|---|
+| Windows x64 | CPU/DML 两棵运行库已入库，CI + release 都在跑 | —（DirectML 包继续只给 x64） | 入库（43.8 MB） |
+| Linux x64 | `ci.yml` 已 configure/build/ctest 通过，运行库靠 `fetch_onnxruntime.ps1 -Platform linux-x64` | release 包与 Linux 打包分支 | 构建期取用，不整棵入库 |
+| Windows arm64 | 无 | 构建树、CI job（`windows-11-arm`）、包 | 构建期取用（`-Platform win-arm64`） |
+| Linux arm64 | 无 | 构建树、CI job（`ubuntu-24.04-arm`）、包 | 构建期取用（`-Platform linux-arm64`） |
+
+`fetch_onnxruntime.ps1` 的 `-Platform` 现在只开放 `win-x64` / `linux-x64`，扩到 arm64 是参数面
+的事：`ValidateSet` 加两项，让 `runtimes/<rid>/native` 命中即可（nupkg 里是否有这两份要在落地时
+用实际解包确认，不能按印象写）。DirectML 的 `-Platform` 硬拒绝必须保留——它不是「暂时不做」，
+而是 Windows x64 之外根本没有这个 provider。
+
+为什么不像 win-x64 那样整棵入库：一次 43.8 MB 已经是 git 历史永久成本，再多三棵就是百兆级，
+而 linux/arm64 的取用成本只是一次网络请求——CI 和发布机都在线，离线机器本来就要求手动放权重，
+多一份引擎不改变这个事实。
+
+### 25.4 对既有章节的影响
+
+- §2 能力表、§9 阶段表、§10 风险表已按本节改写；§12–§24 是历史记录，只改口径不改数字。
+- §13.6 的「P1-5 未做」已被 §14 收口；§14.5 的「动态形状 2× 权重」已被 §23 收口。
+- §23.7 的 Swin2SR 许可正文仍缺：`model/` 只有 BSD-3 与 Apache-2.0（SCUNet）两份，缺
+  `LICENSE-swin2sr.txt`。这条只影响「随包分发许可正文」，不影响 B 通道使用。
+- `ci.yml` 的 macOS job 与本节冲突：它现在还会把整条 run 判红（`continue-on-error` 不吞
+  「取消」，实测 `3c46d69` 的 macOS job 是 `cancelled`、`steps=0`，run 结论仍是 failure），
+  按矩阵应当删除，而不是留成 advisory。
+- `release.yml` 头注释「只发 Windows 因为运行库只有 Windows 包」的前提，在 §25.3 落地后要
+  一起改写：那时是四个平台四个包，Windows x64 出 CPU/DML 两份。

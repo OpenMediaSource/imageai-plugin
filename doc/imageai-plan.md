@@ -1021,7 +1021,7 @@ budget   : the 256 MB budget sustains 70x70, and this model's canvas is fixed at
 
 相对 bicubic：`+1.15 dB PSNR`、`+0.0217 SSIM`、`−0.0001 MS-SSIM`、`−0.0380 GMSD`。闭环里 MS-SSIM 打平是预期内的（源图是 bicubic 降采样，bicubic 复原天然占优）；GMSD 与 PSNR 同向改善，说明是真细节而不是锐化。
 
-**降块路径的端到端实测**：仓库里没有动态形状的真实权重（实权重是固定 224 画布，永远只有「拒绝」这一条路），所以用 `onnx` 1.24 临时生成了一个 415 B 的动态形状 4× 最近邻模型（`ConvTranspose`、`strides=4`、`group=3`，输入 `[1,3,h,w]` 动态）放在 `%TEMP%\ai-dyn`，清单 `tile 64 / overlap 4 / vram_mb 64`，不进仓库。同一张 160×120 输入、同一套 `RunTiled`：
+**降块路径的端到端实测**：仓库里没有动态形状的真实权重（实权重是固定 224 画布，永远只有「拒绝」这一条路），所以先用 `onnx` 1.24 临时生成了一个 415 B 的动态形状 4× 最近邻模型（`ConvTranspose`、`strides=4`、`group=3`，输入 `[1,3,h,w]` 动态）放在 `%TEMP%\ai-dyn` 做探针。同一张 160×120 输入、同一套 `RunTiled`：
 
 | `--vram` | 计划 | `budget` 行 | 结果 |
 |---|---|---|---|
@@ -1029,11 +1029,29 @@ budget   : the 256 MB budget sustains 70x70, and this model's canvas is fixed at
 | 16 MB | `tile 28, halo 4` | `shrinks to 28` | 4 tiles，2.32 ms |
 | 8 MB | `tile 17, halo 4` | `shrinks to 17` | 6 tiles，2.30 ms |
 
-三档都是「缩了再跑」而不是「失败退出」，且第一档的整图与分块结果逐字节相同——这就是本轮要补的那条链：拒绝 → 给数 → 宿主换 tile 续跑 → 结果不变。
+三档都是「缩了再跑」而不是「失败退出」，且第一档的整图与分块结果逐字节相同——这就是本轮要补的那条链：拒绝 → 给数 → 宿主换 tile 续跑 → 结果不变。探针本身不入库，同一路径后来由 `tools/make_test_model.py` 生成的清单条目 + `TestOrtShrink()` 在 CI 里长期覆盖（见本节末）。
 
 **去噪当时没有标定值**：那一轮仓库里没有任何真实去噪权重（`denoise` 只出现在测试夹具），`--op denoise` 会直接以 `no usable model for denoise` 退出，所以 22.1 的表里只有超分一行。补齐的条件是拿到一个真实去噪 ONNX（许可清晰、可入库或按 §20 白名单忽略），用 `--op denoise` 在真实照片上跑同一套数字，再按实测峰值把 `tile / overlap / vram_mb` 写进清单——在拿到之前不编数字。**已于 §24.10 补齐**（SCUNet-PSNR）。
 
 **测试**：`TestFittedTile()` 覆盖「无预算 / 装得下 / 缩块后可跑（并用 `RunTile` 验证新 tile 真的 OK）/ 固定画布 / 低于最小块 / halo 装不下」六个分支；固定画布那一支用 `FixedInputBackend`（只报固定输入尺寸的假后端）在离屏环境下把分支走到，不需要推理引擎。顺带修掉了一个既有测试缺陷：`TestBudgetedTile()` 的成功用例只分配了 `8 × 4 × 8 × 4 = 1024` 字节，而 4× 超分要写 32 行 × 128 字节 = 4096 字节——本机第一次带真实权重跑测试时就以 `0xC0000374`（堆损坏）退出，改为按目标尺寸分配后复现不出来。
+
+**CI 里的端到端覆盖**：`tools/make_test_model.py` 的清单新增 `[budget-up2x]`——同一个动态 2× 图（复用 `nearest-asym-2x.onnx`，不新增二进制）但声明 `tile 64 / overlap 4 / vram_mb 64`，于是 16 MB 预算正好把边长砍一半（`72 × √¼ = 36` 画布 → 28 内尺寸）。那 64 MB 是**虚构值**：最近邻图不分配什么值得测的显存，但预算算术需要一个数，这个条目就是它唯一允许编数的地方，注释里写明了。`TestOrtShrink()` 拿它走完整条链：
+
+| 步骤 | 断言 |
+|---|---|
+| 按清单的 `tile 64` 请求 | `OUT_OF_MEMORY`，错误文本含 `budget`（拒绝在分配之前） |
+| `FittedTile(…, 64, …)` | 返回 `28`（`> 0` 且 `< 64`），`note` 含 `shrinks` |
+| 80×60 图整图跑一次（无预算） | `OK`，作为参照 |
+| 按 28 逐块跑（插件按清单的 4 px 自己 pad，只回填内块） | 每块 `OK`，块数 `9`，结果与整图 `memcmp` 相等，76800 字节逐字节相同 |
+
+实测输出：
+
+```text
+ORT shrink: 80x60 plan -> tile 28 in 9 tiles, 76800 bytes identical
+```
+
+`ci.yml` 的三个 ctest 作业都在 `ctest` 前跑 `python tools/make_test_model.py --out tests/models`，所以这条不需要任何真实权重、也不依赖本机夹具目录，push 就会被验证。顺带记一个 `FittedTile` 的口径细节：`config.overlap = 0` 时它返回的是**内尺寸**（插件自己 pad）；宿主若用 `-1` 自己切真实 halo，返回的就是「这个预算下它最多能递进来的整块缓冲」，要再减去 `2 × 自己的 halo` 才是内块——`TestOrtShrink` 走的是前一种。
+
 ## 23. P1-5② 动态形状真实权重：Swin2SR x2（E 项）
 
 §22 只证明了「预算 → 缩块 → 续跑」这条链能走通，用的还是 415 B 的临时动态模型。这一节换**真实**的动态形状权重，量它的质量和吞吐，并记录它暴露出来的那条约束。权重按 §20 的偏好顺序取：ModelScope → HuggingFace → GitHub release，是否采纳只由 `sha256` 判定。

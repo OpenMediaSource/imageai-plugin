@@ -69,6 +69,11 @@ int BudgetedTileLimit(const IvpAiConfig& config, const ModelSpec& model);
 // above the budget has nowhere to shrink to; both return 0 with `note` saying
 // why, so the caller's own plan fails with RunTile's refusal and its numbers
 // rather than with one made up here.
+//
+// The answer is the interior when the plugin derives the halo (overlap >= 0). A
+// caller that sends -1 supplies its own halo pixels, so nothing here can know how
+// much of the budget its padding eats: the answer is then the whole buffer it may
+// hand in, and the interior is that minus twice its own halo.
 int FittedTile(const IvpAiConfig& config, const ModelSpec& model, AiBackend& backend,
     int tile, std::string& note);
 

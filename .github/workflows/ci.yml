@@ -3,12 +3,16 @@
 # claims to build.
 #
 # Design notes
-# - Platform matrix: Windows x64 and Linux x64 today (doc/imageai-plan.md §25).
-#   The Windows arm64 and Linux arm64 jobs arrive together with their vendored
-#   runtimes. macOS is out of scope and has no job at all: an advisory job still
-#   turned the run red whenever the runner was cancelled (`continue-on-error`
-#   does not cover cancellation), and a red run has to mean "something this
-#   repository supports broke".
+# - Platform matrix: Windows x64, Linux x64 and Linux arm64 (doc/imageai-plan.md
+#   §25); Windows arm64 is the last one, waiting on a runner we can trust. macOS
+#   is out of scope and has no job at all: an advisory job still turned the run
+#   red whenever the runner was cancelled (`continue-on-error` does not cover
+#   cancellation), and a red run has to mean "something this repository supports
+#   broke".
+# - Only win-x64 vendors its runtime. The other platforms fetch theirs at build
+#   time into a platform-named folder, which is why the Linux arm64 job proves
+#   the engine loads on that architecture instead of only proving the sources
+#   compile there.
 # - The ONNX Runtime this repository vendors is Windows-only: the tree carries
 #   .dll/.lib, and backend_ort.cpp resolves `OrtGetApiBase` from a library it
 #   loads at run time (LoadLibrary, or dlopen elsewhere) instead of linking an
@@ -149,4 +153,67 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build-linux --output-on-failure
+
+  # The only ARM64 gate GitHub can run today. It fetches the arm64 runtime at
+  # build time (that tree is not vendored, plan §25.3), so a green job means the
+  # engine really loads and the inference path really works on ARM64 - not just
+  # that the sources compile on another architecture.
+  linux-arm64:
+    name: Linux arm64 / GCC (engine fetched at build time)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Verify submodules are initialized
+        run: |
+          if git submodule status --recursive | grep -q '^-'; then
+            echo "::error::Uninitialized submodules detected"
+            git submodule status --recursive
+            exit 1
+          fi
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake
+
+      - name: Fetch the arm64 runtime
+        run: >
+          pwsh tools/fetch_onnxruntime.ps1
+          -Platform linux-arm64
+          -Destination third_party/onnxruntime-linux-arm64
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install fixture dependencies
+        run: python -m pip install --disable-pip-version-check onnx numpy
+
+      - name: Restore build tree
+        uses: actions/cache@v4
+        with:
+          path: build-linux-arm64
+          key: linux-arm64-gcc-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'tools/**', 'tests/**') }}
+          restore-keys: |
+            linux-arm64-gcc-
+
+      - name: Configure
+        run: >
+          cmake -S . -B build-linux-arm64
+          -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release
+          -DIMAGEAI_ORT_DIR=third_party/onnxruntime-linux-arm64
+
+      - name: Build
+        run: cmake --build build-linux-arm64 --parallel
+
+      - name: Generate test fixtures
+        run: python tools/make_test_model.py --out tests/models
+
+      - name: Test
+        run: ctest --test-dir build-linux-arm64 --output-on-failure
 

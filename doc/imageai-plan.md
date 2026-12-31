@@ -1521,5 +1521,39 @@ opcode 数字保留不删：将来真要做，协议不用改，`reserved` 只�
 必须有命中——只有 CMake 真的找到头文件并进了 staging 才会有这个文件，而「没引擎」那种配置
 照样能编译通过。没有这一步，一个从不加载运行库的 arm64 job 绿了也没证明任何事。
 
-Windows arm64 仍未做：`win-arm64` 的 payload 已经在包里（见上），缺的是一个能信的
-`windows-11-arm` runner 与对应的打包分支，排在 Linux arm64 之后。
+Windows arm64 的构建随后也落地了，见 §25.6。仍未做的是 Release 侧的多平台打包分支。
+
+### 25.6 Windows arm64 跑起来：镜像里没有 Visual Studio（2026-12-31）
+
+`windows-11-arm` 不是「x64 镜像换个架构」那么简单，第一版 job 就栽在这上面：
+
+| 现象 | 根因 |
+|---|---|
+| Configure 报 `CMake Error at CMakeLists.txt:3 (project): Generator Visual Studio 17 2022 could not find any instance of Visual Studio.` | 该 runner 镜像**根本没有装 Visual Studio**（连 Build Tools 也没有），vswhere 找不到任何实例，`-G "Visual Studio 17 2022" -A arm64` 无从落脚 |
+
+定位这条根因的方式值得记下来：**job 日志需要 token 才能读（匿名 403），check run 的 annotations
+却可以匿名读**。所以工作流里 Configure 失败时用 `::error::configure failed with exit N : ...`
+把 CMake 输出末尾几行压成一条注记，失败原因就直接出现在注记里，不用等谁开浏览器翻日志。
+
+修法是 job 自己装 ARM64 工具链，而不是换生成器：
+
+- 下载 `https://aka.ms/vs/17/release/vs_BuildTools.exe` 到 `$RUNNER_TEMP`，用
+  `--quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools
+  --add Microsoft.VisualStudio.Component.VC.Tools.arm64 --includeRecommended` 静默安装。
+  这个 bootstrapper 是 x86 的，靠 ARM64 Windows 的 x86 模拟就能跑。
+- 生成器保持 `Visual Studio 17 2022` + `-A arm64`：装了 VCTools 之后 vswhere 就能找到，
+  不必切 Ninja / clang-cl（后者在无 MSVC ARM64 头库时也编不出来，换生成器解决不了问题）。
+
+实测（run `945b9f2`）这条 job 全绿，各步耗时也就看出代价在哪：
+
+| 步 | 耗时 | 说明 |
+|---|---|---|
+| Install the ARM64 build tools | ~4 min | 几 GB 下载+安装，是这条路唯一的硬成本 |
+| Configure | 14 s | 找到 VS + ARM64 工具集，按 `-DIMAGEAI_ORT_DIR=third_party/onnxruntime-win-arm64` 建树 |
+| Build | 16 s | 出 arm64 的 `imageai_plugin.dll` |
+| Verify the runtime was staged | 1 s | `onnxruntime.dll` 落在 staging，证明引擎真的被链接进来 |
+| Test | 1 s | ctest 全过；无真实权重时 `imageai_smoke` 报 "no runnable model" 算跳过 |
+
+至此四平台在 CI 里都有真实构建：`windows`（matrix，win x64 CPU/DML）、`linux`（无引擎的
+x64 基线）、`linux-arm64`、`windows-arm64`（后两者带引擎 + staging 断言）。`release.yml`
+仍然只发 Windows x64，四平台打包是下一件事。

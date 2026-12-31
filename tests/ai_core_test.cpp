@@ -826,6 +826,148 @@ void TestOrtDenoise()
 #endif
 }
 
+// The budget pair from the host's side, on a real runtime: the plan the host asked
+// for is refused, `FittedTile` answers with a smaller one, and walking that smaller
+// plan has to produce the same bytes as one untiled pass. `TestFittedTile` proves
+// the arithmetic with a fake backend; the part it cannot prove is that the tile it
+// hands back is a tile the graph will actually run and that the seam math still
+// closes - shrinking a plan is where an off-by-one in the halo becomes visible.
+// `budget-up2x` is the fixture with a declared footprint, so the budget bites.
+void TestOrtShrink()
+{
+#ifdef IMAGEAI_WITH_ORT
+    std::string error;
+    ImageAI::ModelRegistry registry;
+    const std::string dir = ImageAI::ModelsDirectory();
+    if (!registry.LoadFromDirectory(dir, error))
+    {
+        std::printf("skipping ORT shrink: %s (%s)\n", error.c_str(), dir.c_str());
+        return;
+    }
+    const ImageAI::ModelSpec* model = registry.Find("budget-up2x");
+    if (model == nullptr || !model->installed)
+    {
+        std::printf("skipping ORT shrink: no budget-up2x model in %s\n", dir.c_str());
+        return;
+    }
+
+    std::unique_ptr<ImageAI::AiBackend> backend = ImageAI::CreateAiBackend();
+    if ((backend->SupportedBackends() & (1u << IVP_AI_BACKEND_CPU)) == 0)
+    {
+        std::printf("skipping ORT shrink: cpu backend unavailable\n");
+        return;
+    }
+
+    IvpAiConfig config{};
+    config.struct_size = sizeof(IvpAiConfig);
+    config.enabled = 1;
+    config.backend = IVP_AI_BACKEND_CPU;
+    // 0: the halo is the plugin's to derive from the manifest (4 px), which is the
+    // mode `FittedTile` answers for - its number is the interior, and the padded
+    // canvas it measured stays inside the budget. A host that sends `-1` supplies
+    // the halo itself, so there the answer is the whole buffer it may hand in.
+    config.overlap = 0;
+    config.max_vram_mb = 16;
+
+    const int scale = 2;
+    const int declared = static_cast<int>(model->tileSize);
+    CHECK(declared == 64);
+
+    // The manifest's own tile does not fit a 16 MB budget, and the refusal names the
+    // number instead of failing inside the runtime.
+    std::vector<uint8_t> declaredIn(static_cast<std::size_t>(declared) * declared * 4, 40);
+    std::vector<uint8_t> declaredOut(
+        static_cast<std::size_t>(declared * scale) * (declared * scale) * 4, 0);
+    error.clear();
+    CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, config, *model, *backend,
+        declaredIn.data(), declared, declared, declared * 4, declaredOut.data(),
+        declared * scale * 4, error) == IVP_STATUS_OUT_OF_MEMORY);
+    CHECK(error.find("budget") != std::string::npos);
+
+    // The answer is a quarter of the footprint, i.e. half the side: 72 * sqrt(1/4).
+    std::string note;
+    const int fitted = ImageAI::FittedTile(config, *model, *backend, declared, note);
+    CHECK(fitted > 0);
+    CHECK(fitted < declared);
+    CHECK(note.find("shrinks") != std::string::npos);
+    if (fitted <= 0)
+        return;
+
+    const int fullW = 80;
+    const int fullH = 60;
+    std::vector<uint8_t> full(static_cast<std::size_t>(fullW) * fullH * 4);
+    for (int y = 0; y < fullH; ++y)
+    {
+        for (int x = 0; x < fullW; ++x)
+        {
+            uint8_t* pixel = full.data() + (static_cast<std::size_t>(y) * fullW + x) * 4;
+            pixel[0] = static_cast<uint8_t>((x * 37) & 0xFF);
+            pixel[1] = static_cast<uint8_t>((y * 53) & 0xFF);
+            pixel[2] = static_cast<uint8_t>(((x ^ y) * 11) & 0xFF);
+            pixel[3] = 255;
+        }
+    }
+
+    // One untiled pass under no budget: this is the answer the tiled pass must match.
+    std::vector<uint8_t> whole(static_cast<std::size_t>(fullW * scale) *
+        (fullH * scale) * 4, 0);
+    IvpAiConfig wholeConfig = config;
+    wholeConfig.max_vram_mb = 0;
+    error.clear();
+    CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, wholeConfig, *model, *backend,
+        full.data(), fullW, fullH, fullW * 4, whole.data(), fullW * scale * 4,
+        error) == IVP_STATUS_OK);
+
+    // Walk the plan the budget allowed: interior tiles of `fitted` and only the
+    // interior copied back. The halo is not this test's to supply - the plugin pads
+    // each tile by the 4 px the manifest declares, which is exactly the padding
+    // `FittedTile` sized the plan against.
+    std::vector<uint8_t> tiled(whole.size(), 0);
+    int tiles = 0;
+    for (int ty = 0; ty < fullH; ty += fitted)
+    {
+        for (int tx = 0; tx < fullW; tx += fitted)
+        {
+            const int innerW = std::min(fitted, fullW - tx);
+            const int innerH = std::min(fitted, fullH - ty);
+
+            std::vector<uint8_t> tileIn(static_cast<std::size_t>(innerW) * innerH * 4);
+            for (int row = 0; row < innerH; ++row)
+            {
+                std::memcpy(tileIn.data() + static_cast<std::size_t>(row) * innerW * 4,
+                    full.data() + static_cast<std::size_t>(ty + row) * fullW * 4 +
+                        static_cast<std::size_t>(tx) * 4,
+                    static_cast<std::size_t>(innerW) * 4);
+            }
+            const int bufOutW = innerW * scale;
+            std::vector<uint8_t> tileOut(
+                static_cast<std::size_t>(bufOutW) * innerH * scale * 4);
+            error.clear();
+            CHECK(ImageAI::RunTile(IVP_OP_AI_SUPERRES, config, *model, *backend,
+                tileIn.data(), innerW, innerH, innerW * 4, tileOut.data(),
+                bufOutW * 4, error) == IVP_STATUS_OK);
+
+            for (int row = 0; row < innerH * scale; ++row)
+            {
+                std::memcpy(
+                    tiled.data() +
+                        static_cast<std::size_t>(ty * scale + row) * fullW * scale * 4 +
+                        static_cast<std::size_t>(tx * scale) * 4,
+                    tileOut.data() + static_cast<std::size_t>(row) * bufOutW * 4,
+                    static_cast<std::size_t>(innerW * scale) * 4);
+            }
+            ++tiles;
+        }
+    }
+    CHECK(tiles > 1);  // otherwise "tiled" proves nothing about the seam
+    CHECK(std::memcmp(whole.data(), tiled.data(), whole.size()) == 0);
+    std::printf("ORT shrink: %dx%d plan -> tile %d in %d tiles, %d bytes identical\n",
+        fullW, fullH, fitted, tiles, static_cast<int>(whole.size()));
+#else
+    std::printf("skipping ORT shrink: built without an inference engine\n");
+#endif
+}
+
 // A weight file whose exporter froze the input size is the normal case for a real
 // super-resolution model (Real-ESRGAN ships as 1x3x224x224 and nothing else), and
 // it turns the manifest's `overlap` into a hint: the padded canvas has to land
@@ -1261,6 +1403,7 @@ int main()
     TestPerfSnapshot();
     TestOrtAcceptance();
     TestOrtDenoise();
+    TestOrtShrink();
     TestFixedShapeHalo();
     TestBudgetedTile();
     TestFittedTile();

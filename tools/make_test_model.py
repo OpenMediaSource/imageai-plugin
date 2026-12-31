@@ -194,6 +194,24 @@ overlap = 4
 vram_mb = 0
 weights = nearest-fixed-64-2x.onnx
 license = CC0-1.0
+
+[budget-up2x]
+name = Nearest upscaler 2x (budget fixture)
+version = 1.0.0
+ops = superres
+backends = cpu
+scale = 2
+; The same dynamic graph as `tile-up2x`, but with a declared footprint so a small
+; `max_vram_mb` has something to cut: `TestOrtShrink` asks for tile 64, has to be
+; refused, and then walks the tile `FittedTile` answers with. The 64 MB figure is
+; fiction - a nearest-neighbour graph allocates nothing worth measuring - but the
+; budget arithmetic needs a number, and this entry is the one place it may be made
+; up. 64 = 72x72 canvas at `overlap = 4`, so 16 MB halves the side exactly.
+tile = 64
+overlap = 4
+vram_mb = 64
+weights = nearest-asym-2x.onnx
+license = CC0-1.0
 """
 
 

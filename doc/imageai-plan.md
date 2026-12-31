@@ -1502,3 +1502,24 @@ opcode 数字保留不删：将来真要做，协议不用改，`reserved` 只�
   按矩阵应当删除，而不是留成 advisory。
 - `release.yml` 头注释「只发 Windows 因为运行库只有 Windows 包」的前提，在 §25.3 落地后要
   一起改写：那时是四个平台四个包，Windows x64 出 CPU/DML 两份。
+
+### 25.5 第一次让 Linux arm64 真的跑起来（2026-12-31）
+
+三件先落地的事，都不是「改一行参数」那么小：
+
+| 事 | 结论 |
+|---|---|
+| `fetch_onnxruntime.ps1` 的 `-Platform` | 从 `win-x64`/`linux-x64` 扩到四个值。**默认目标目录按平台分**：`win-x64` 还落 `third_party/onnxruntime`，其余落 `onnxruntime-<platform>`——原来 linux-x64 也会落进 `third_party/onnxruntime`，那会把入库的 Windows 树覆盖掉，在 Linux 上克隆时必踩。DirectML 的 `-Platform` 硬拒绝保留 |
+| nupkg 里到底有没有 arm64 | 有。`microsoft.ml.onnxruntime 1.20.1` 的 `runtimes/` 含 `win-x64`、`win-x86`、`win-arm64`、`linux-x64`、`linux-arm64`、`osx-x64`、`osx-arm64`、`android`、`ios`；`linux-arm64` 是 `libonnxruntime.so` + `libonnxruntime_providers_shared.so`，`win-arm64` 是 `onnxruntime.dll` + `.lib` + `providers_shared` 两个文件。DirectML 包只有 `win-x64` 的 `DirectML.dll`，这条按设计不可迁移 |
+| CI 的 arm64 job | `ubuntu-24.04-arm` 这个 label 存在且可用（公开仓的 arm64 hosted runner）；`pwsh` 镜像自带；首次 run `52919953366` 四个 job 全 success，arm64 这一条带引擎构建并跑完 ctest |
+
+一条边界写清楚：**arm64 job 不声明「引擎真的能跑某个权重」**。它带的是 400 B 的 `tile-up2x`
+夹具与 `denoise-gauss3`，能证明会话建得起来、分块与整图对得上；真实权重的数字要等
+`fetch_models.ps1` 在 arm64 上落地（权重是 45–90 MB 的 release 资产，CI 里不装）。
+
+为了不让这个 job「空绿」，构建后加了一步断言：`find build-linux-arm64 -name libonnxruntime.so`
+必须有命中——只有 CMake 真的找到头文件并进了 staging 才会有这个文件，而「没引擎」那种配置
+照样能编译通过。没有这一步，一个从不加载运行库的 arm64 job 绿了也没证明任何事。
+
+Windows arm64 仍未做：`win-arm64` 的 payload 已经在包里（见上），缺的是一个能信的
+`windows-11-arm` runner 与对应的打包分支，排在 Linux arm64 之后。

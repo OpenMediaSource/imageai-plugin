@@ -177,6 +177,15 @@ if(IMAGEAI_BUILD_TESTS)
         COMMAND imageai_smoke "$<TARGET_FILE:imageai_plugin>"
             --models "${CMAKE_CURRENT_SOURCE_DIR}/tests/models"
             --model denoise-gauss3)
+    # And once more through the restore opcode. Denoise and restore share one 1:1
+    # path and differ only in the opcode and the weight, so `restore-sharp3` is the
+    # same 3x3 fixture with a sharpening kernel: the seam assertion stays
+    # byte-exact, and a restore run that quietly used the denoise weight - or never
+    # reached `IVP_OP_AI_RESTORE` - fails here instead of shipping untested.
+    add_test(NAME imageai_smoke_restore
+        COMMAND imageai_smoke "$<TARGET_FILE:imageai_plugin>"
+            --models "${CMAKE_CURRENT_SOURCE_DIR}/tests/models"
+            --model restore-sharp3)
 
     # Real-image diagnostic: reads a PPM, optionally adds deterministic noise and
     # reports the PSNR of the shipped weights together with a tiled/whole

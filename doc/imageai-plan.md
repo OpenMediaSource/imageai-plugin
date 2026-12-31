@@ -1401,6 +1401,10 @@ halo 只能取到 32 不是保守：`tile 128` 时工具把 halo 上限夹在 `t
 |---|---|
 | `imageai_smoke`（自动，超分夹具） | 通过（与改动前同一记录） |
 | `imageai_smoke_denoise`（`denoise-gauss3`） | `model: … op denoise scale=1`，`tiled result matches the single pass` |
+
+> 更正（§27.2）：上面那条「matches」当时是空断言。夹具清单写的 `tile = 256`，而冒烟图只有
+> 32x24，一个 tile 就覆盖整图，比较的是同一次调用的两份输出。§27.2 修掉了这个布局并把
+> restore opcode 也纳进来。
 | `imageai_smoke --model scunet-psnr` | `tiled check skipped: 'scunet-psnr' snaps every canvas to a 64 px grid, which a 32x24 image cannot host at the 16 px seam layout` |
 
 最后那条是刻意的：冒烟的接缝布局是 16 px 块 / 8 px halo、图只有 32x24，64 网格连一个合法画布都放不下（试过按 `align` 反推布局，角落画布必然落在网格外），硬套只会得到一条永远为 0 的空断言。所以 SCUNet 的接缝证据仍然只有 `ai_compare` 那两张表，冒烟对它只说「为什么跳过」。守卫放在单遍之前，否则会先被插件以「画布 54x46 不在网格上」拒绝，报成 `single pass skipped` 而看不出真正原因。
@@ -1703,3 +1707,81 @@ receptive global / backends cpu`。DML 未验证，按既有口径只声明 cpu�
   这是本轮唯一一个「交付了但用户必须知道边界」的东西，藏起来比不上架更糟。
 - `model/LICENSE-swin2sr.txt` 补齐（Apache-2.0 正文，与 `LICENSE-scunet.txt` 同一份文本，
   11409 B），`.gitignore` 的白名单加了一项。
+
+## 27. 把 restore opcode 放进回归，并修掉「一条从未生效的接缝断言」（2026-12-31）
+
+§26 让 `restore` 有了真权重，但 CI 里仍然一条断言都没有：`imageai_smoke` 只认
+`IVP_OP_AI_SUPERRES` 与 `IVP_OP_AI_DENOISE`，`restore` 记录会被当成「不可运行」跳过。真权重
+275 MB 也进不了 CI，所以这条回归只能靠夹具，而不能靠 `nafnet-gopro`。
+
+### 27.1 夹具：同一个图，换核
+
+denoise 与 restore 共用一条 1:1 代码路径，差别只在 opcode 与权重，所以夹具也共用同一个构造：
+3x3 分组卷积 + edge padding，只换核。`tools/make_test_model.py` 里把两者抽成
+`build_conv1x1()`，新增 `restore-sharp3`（核 `[[0,-1,0],[-1,5,-1],[0,-1,0]]`，即 5 倍中心减
+四邻的锐化核，和上面的高斯核方向相反）。清单条目 `ops = restore / scale = 0 / tile 256 /
+overlap 8`，`cc0-1.0`。
+
+核选锐化而不是再放一个高斯，是为了让「restore 悄悄用了去噪权重」这种错也能在字节上暴露。
+
+### 27.2 顺手发现的旧问题：`imageai_smoke_denoise` 的接缝断言一直是空的
+
+`restore-sharp3` 加进去、跑通以后看输出才发现不对：
+
+```
+model: restore-sharp3 op restore scale=1 input 32x24
+tiling: 256 px tiles with a 8 px halo
+smoke: tiled result matches the single pass
+```
+
+夹具清单写的是 `tile = 256`（一个真实宿主会用的块长），而冒烟图只有 32x24——**一个 tile 就覆盖
+整图**，「分块结果 == 单遍结果」比较的是同一次调用的两份输出，永远相等。之前
+`imageai_smoke_denoise` 也是这样：它从 2026-12-30 加上起就没验证过任何 halo 行为。
+
+修法不是给夹具改块长（那只是让夹具迁就工具），而是在工具里承认这条：
+
+```cpp
+else if (tile >= fullW || tile >= fullH)
+{
+    // A 256 px tile on a 32x24 image splits into one tile, which is the single
+    // pass again - the comparison would pass without ever calling the halo path.
+    tile = std::min(tile, kSeamTile);   // 16
+    halo = std::min(halo, kSeamHalo);   // 8
+```
+
+并把这一句打进输出（`forced to 16 px tiles / 8 px halo … (manifest says 256 / 8, which fits a
+32x24 image in one tile)`），这样日志里能一眼看出测的是哪种布局，而不是只看到一句「matches」。
+改完三个夹具都真的切成 4 块（16 / 8 / 8 与 8 的边界），仍是逐字节相同：
+
+| 夹具 | opcode | 布局（改后） | 结果 |
+|---|---|---|---|
+| `tile-up2x` | superres | 16 px tile / 4 px halo | `tiled result matches the single pass` |
+| `denoise-gauss3` | denoise | 16 px tile / 8 px halo | 同 |
+| `restore-sharp3` | restore | 16 px tile / 8 px halo | 同 |
+
+### 27.3 这条断言真的会失败吗——用 9x9 核做反向验证
+
+「通过」本身不说明断言有分辨力，所以另做了一次一次性的反向验证（scratch，不入库）：生成一个
+9x9 均值核（半径 4）的 restore 夹具，同一张 32x24 图跑两次：
+
+| 清单 halo | 结果 |
+|---|---|
+| `overlap = 3`（小于核半径） | `FAILED ai_smoke.cpp:783: std::memcmp(...) == 0`，退出码 1 |
+| `overlap = 8` | `tiled result matches the single pass`，退出码 0 |
+
+即：halo 不够时它确实报错，够了就不报。顺带说明 `overlap = 0` 在工具里等于「没有意见」→ 回落
+到 4 px（`kFallbackHalo`），所以想构造「零 halo 的失败」得从核半径下手，而不是把清单写成 0。
+
+### 27.4 现在的覆盖
+
+`ctest` 四条：`imageai_core_test`、`imageai_smoke`（superres）、`imageai_smoke_denoise`、
+`imageai_smoke_restore`；本机 4/4 通过，总耗时 0.52 s。`imageai_smoke` 的选模仍是
+superres > denoise > restore 的次序（`OpRank`），所以无参数那条 CI 调用覆盖的仍然是老记录，
+两个 1:1 opcode 靠 `--model` 显式进入。
+
+### 27.5 仍未覆盖的部分
+
+- 真权重 `nafnet-gopro` 在 restore 路径上的质量没有任何自动检查——CI 拿不到 275 MB 资产，
+  §26.2 的表仍然是手工测的。要把这条也变成回归，需要把真实照片裁切与期望阈值一起入库（下一步）。
+- `restore` 的 DML 后端、arm64 上的 restore 行为都没测。CI 的 arm64 job 跑的是同一个 ctest，
+  所以夹具这条在 arm64 上是覆盖到的，真权重不是。

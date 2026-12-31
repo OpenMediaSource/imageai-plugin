@@ -10,12 +10,14 @@
 //   imageai_smoke <path to imageai_plugin.dll> [--models <dir>] [--model <id>]
 //
 // Exit code 0 means: the ABI version matches, the manifest parses, and the
-// selected model produced a result of the size its manifest promises. Both opcodes
-// go through the same path - `IVP_OP_AI_SUPERRES` scales the output, `IVP_OP_AI_DENOISE`
-// is 1:1 (`scale = 0` in the manifest, read as 1 here) - because the seam this tool
-// guards against is the host's tiling loop, not the model's job. Auto-selection
-// prefers a super-resolution record so the CI invocation keeps exercising what it
-// always did; `--model scunet-psnr` reaches the denoise one.
+// selected model produced a result of the size its manifest promises. All three
+// AI opcodes go through the same path - `IVP_OP_AI_SUPERRES` scales the output,
+// `IVP_OP_AI_DENOISE` and `IVP_OP_AI_RESTORE` are 1:1 (`scale = 0` in the
+// manifest, read as 1 here) - because the seam this tool guards against is the
+// host's tiling loop, not the model's job. Auto-selection prefers a
+// super-resolution record, then denoise, then restore, so the CI invocation keeps
+// exercising what it always did; `--model scunet-psnr` reaches the denoise record
+// and `--model restore-sharp3` the restore one.
 //
 // When the model also accepts the small smoke image - the dynamic fixtures do - a
 // two-tile pass with a real halo is compared with one untiled pass. For a
@@ -347,6 +349,34 @@ struct Pick
     IvpAiModelInfo info{};
 };
 
+const char* OpName(uint32_t opcode)
+{
+    switch (opcode)
+    {
+    case IVP_OP_AI_SUPERRES: return "superres";
+    case IVP_OP_AI_DENOISE: return "denoise";
+    case IVP_OP_AI_RESTORE: return "restore";
+    default: break;
+    }
+    return "unknown";
+}
+
+// Which opcode wins when nothing is named on the command line. Super-resolution
+// stays first because that is the record CI has always exercised; restore is last
+// because it is the newest and auto-picking it would silently stop covering the
+// other two.
+int OpRank(uint32_t opcode)
+{
+    switch (opcode)
+    {
+    case IVP_OP_AI_SUPERRES: return 3;
+    case IVP_OP_AI_DENOISE: return 2;
+    case IVP_OP_AI_RESTORE: return 1;
+    default: break;
+    }
+    return 0;
+}
+
 void QueryManifest(const IvpPluginApi* api, void* instance, const char* wantId,
     Pick& pick)
 {
@@ -399,17 +429,18 @@ void QueryManifest(const IvpPluginApi* api, void* instance, const char* wantId,
         const bool installed = (info.flags & IVP_AI_MODEL_FLAG_INSTALLED) != 0;
         const bool superres =
             (info.op_mask & IVP_CAP_BIT(IVP_OP_AI_SUPERRES)) != 0;
-        // A denoise record is 1:1 and runs through the same ABI, so the same
-        // whole-vs-tiled check applies; only the opcode and the output size differ.
-        // Superres wins when a record somehow serves both, because that is the
-        // check CI has always run.
+        // A denoise or restore record is 1:1 and runs through the same ABI, so the
+        // same whole-vs-tiled check applies; only the opcode and the output size
+        // differ. Superres wins when a record somehow serves both, because that is
+        // the check CI has always run.
         const bool denoise = (info.op_mask & IVP_CAP_BIT(IVP_OP_AI_DENOISE)) != 0;
+        const bool restore = (info.op_mask & IVP_CAP_BIT(IVP_OP_AI_RESTORE)) != 0;
         std::printf("  %s  %s  scale=%d  %s%s%s\n", info.id, info.name,
             info.scale, installed ? "installed" : "missing",
             (info.flags & IVP_AI_MODEL_FLAG_AVAILABLE) ? " available" : "",
             info.reason[0] != '\0' ? info.reason : "");
 
-        if (!installed || (!superres && !denoise))
+        if (!installed || (!superres && !denoise && !restore))
             continue;
         if (wantId != nullptr && std::strcmp(wantId, info.id) != 0)
             continue;
@@ -419,7 +450,8 @@ void QueryManifest(const IvpPluginApi* api, void* instance, const char* wantId,
         // nothing better is on offer.
         const bool dynamicInput =
             info.min_width <= kBaseW && info.min_height <= kBaseH;
-        const uint32_t op = superres ? IVP_OP_AI_SUPERRES : IVP_OP_AI_DENOISE;
+        const uint32_t op = superres ? IVP_OP_AI_SUPERRES
+            : (denoise ? IVP_OP_AI_DENOISE : IVP_OP_AI_RESTORE);
         if (wantId != nullptr)
         {
             pick.info = info;
@@ -428,11 +460,10 @@ void QueryManifest(const IvpPluginApi* api, void* instance, const char* wantId,
             pick.found = true;
             continue;
         }
-        // Auto-selection still prefers superres: the CI smoke runs without --model
-        // and must keep exercising the same record it always did. Within one opcode
-        // a dynamic-input record still beats a fixed-input one.
-        const bool betterOp = pick.found && pick.op != IVP_OP_AI_SUPERRES &&
-            op == IVP_OP_AI_SUPERRES;
+        // Auto-selection prefers superres, then denoise, then restore: the CI smoke
+        // runs without --model and must keep exercising the same record it always
+        // did. Within one opcode a dynamic-input record still beats a fixed-input one.
+        const bool betterOp = pick.found && OpRank(op) > OpRank(pick.op);
         const bool betterShape = pick.found && pick.op == op && dynamicInput &&
             !pick.dynamicInput;
         if (!pick.found || betterOp || betterShape)
@@ -445,8 +476,8 @@ void QueryManifest(const IvpPluginApi* api, void* instance, const char* wantId,
     }
 
     if (wantId != nullptr && !pick.found)
-        std::printf("model '%s' is not an installed super-resolution or denoise model\n",
-            wantId);
+        std::printf("model '%s' is not an installed super-resolution, denoise or "
+                    "restore model\n", wantId);
 }
 
 // Signs the plugin's own value for "no opinion": overlap 0 is the host asking
@@ -545,7 +576,7 @@ int main(int argc, char** argv)
     const int fullW = std::max(kBaseW, static_cast<int>(model.min_width));
     const int fullH = std::max(kBaseH, static_cast<int>(model.min_height));
     std::printf("model: %s op %s scale=%d input %dx%d\n", model.id,
-        pick.op == IVP_OP_AI_SUPERRES ? "superres" : "denoise", scale, fullW, fullH);
+        OpName(pick.op), scale, fullW, fullH);
 
     // A coarse canvas grid makes this check impossible before it starts: every
     // canvas the tool asks for (a full tile, a tile plus its halo, the clipped
@@ -628,6 +659,18 @@ int main(int argc, char** argv)
         std::printf("tiling: forced to %d px tiles / %d px halo for the seam check "
                     "(manifest says %u / %u)\n",
             tile, halo, model.tile_size, model.overlap);
+    }
+    else if (tile >= fullW || tile >= fullH)
+    {
+        // A 256 px tile on a 32x24 image splits into one tile, which is the single
+        // pass again - the comparison would pass without ever calling the halo
+        // path. Both 1:1 fixtures declare 256 (a realistic host tile), so without
+        // this the denoise and restore tests would assert nothing.
+        tile = std::min(tile, kSeamTile);
+        halo = std::min(halo, kSeamHalo);
+        std::printf("tiling: forced to %d px tiles / %d px halo for the seam check "
+                    "(manifest says %u / %u, which fits a %dx%d image in one tile)\n",
+            tile, halo, model.tile_size, model.overlap, fullW, fullH);
     }
     else
     {

@@ -206,16 +206,29 @@ if(IMAGEAI_BUILD_TESTS)
         # broken manifest section, a renamed file) is exactly what this catches -
         # but it moves by one whenever a fixture is added, so update it deliberately
         # (fixtures 1..5 -> 6 when restore-sharp3 landed, doc 27).
-        add_test(NAME imageai_compare_budget_fits
-            COMMAND imageai_compare --synth 96x64 --all-models --vram 1024)
-        set_tests_properties(imageai_compare_budget_fits PROPERTIES
-            ENVIRONMENT "IMAGEAI_MODELS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/models"
-            PASS_REGULAR_EXPRESSION "6 row\\(s\\), 0 failure\\(s\\)")
-        add_test(NAME imageai_compare_budget_shrink
-            COMMAND imageai_compare --synth 96x64 --all-models --vram 16)
-        set_tests_properties(imageai_compare_budget_shrink PROPERTIES
-            ENVIRONMENT "IMAGEAI_MODELS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/models"
-            PASS_REGULAR_EXPRESSION "64->28")
+        #
+        # Both entries need `tests/models` to exist at configure time: with no
+        # fixtures the table is legitimately empty ("0 row(s)"), so the row-count
+        # assertion would fail for a reason that has nothing to do with the code. A
+        # checkout that never ran tools/make_test_model.py gets these two skipped
+        # with a note; CI generates the fixtures before configuring on every job
+        # that can open a model, so the gate is never silently narrowed there.
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/models/models.conf")
+            add_test(NAME imageai_compare_budget_fits
+                COMMAND imageai_compare --synth 96x64 --all-models --vram 1024)
+            set_tests_properties(imageai_compare_budget_fits PROPERTIES
+                ENVIRONMENT "IMAGEAI_MODELS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/models"
+                PASS_REGULAR_EXPRESSION "6 row\\(s\\), 0 failure\\(s\\)")
+            add_test(NAME imageai_compare_budget_shrink
+                COMMAND imageai_compare --synth 96x64 --all-models --vram 16)
+            set_tests_properties(imageai_compare_budget_shrink PROPERTIES
+                ENVIRONMENT "IMAGEAI_MODELS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/models"
+                PASS_REGULAR_EXPRESSION "64->28")
+        else()
+            message(STATUS "tests/models/models.conf is absent: skipping the "
+                "imageai_compare budget tests (run tools/make_test_model.py --out "
+                "tests/models, then re-configure)")
+        endif()
     endif()
 endif()
 

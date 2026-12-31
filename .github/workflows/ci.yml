@@ -170,6 +170,25 @@ jobs:
           restore-keys: |
             linux-gcc-${{ matrix.variant }}-
 
+      # Before Configure, not before Test: the `imageai_compare` budget tests are
+      # registered only when `tests/models/models.conf` already exists (CMakeLists),
+      # and `imageai_smoke` needs the fixtures to do anything but skip. Generating
+      # them afterwards would leave this job green while exercising nothing, which
+      # is the failure mode the engine variant exists to avoid.
+      - name: Set up Python
+        if: matrix.fetch_runtime == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install fixture dependencies
+        if: matrix.fetch_runtime == 'true'
+        run: python -m pip install --disable-pip-version-check onnx numpy
+
+      - name: Generate test fixtures
+        if: matrix.fetch_runtime == 'true'
+        run: python tools/make_test_model.py --out tests/models
+
       - name: Configure
         run: >
           cmake -S . -B build-linux-${{ matrix.slug }}

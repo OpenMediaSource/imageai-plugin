@@ -211,6 +211,16 @@ jobs:
       - name: Build
         run: cmake --build build-linux-arm64 --parallel
 
+      # Without this the job would also go green in the deliberate "no engine"
+      # configuration, which proves nothing about ARM64: staging only happens
+      # when CMake found the runtime's headers and its libonnxruntime.so.
+      - name: Verify the runtime was staged
+        run: |
+          set -eu
+          found=$(find build-linux-arm64 -name 'libonnxruntime.so' -print -quit)
+          echo "staged runtime: $found"
+          test -n "$found"
+
       - name: Generate test fixtures
         run: python tools/make_test_model.py --out tests/models
 

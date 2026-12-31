@@ -92,6 +92,19 @@ jobs:
             # is where modelscope answered slowly enough to time out on the first try.
             url_alt: https://huggingface.co/deepghs/image_restoration/resolve/main/SCUNet-PSNR.onnx
             license_file: model/LICENSE-scunet.txt
+          # NAFNet-GoPro deblur: the first restore weight (doc 26). MIT upstream
+          # (megvii-research/NAFNet), and the text is fetched from the upstream
+          # repository at pack time because raw.githubusercontent does not answer
+          # from the development machine - the archive still has to carry the
+          # terms. 275 MB, which is far past anything that belongs in git.
+          - id: nafnet-gopro
+            version: 1.0.0
+            file: nafnet-gopro.onnx
+            bytes: "275371113"
+            sha256: 00c07294585512d162bc2313a2a12cd8d9cd532d0981d0d01f444bd48c4330cd
+            url: https://modelscope.cn/models/deepghs/image_restoration/resolve/master/NAFNet-GoPro-width64.onnx
+            url_alt: https://huggingface.co/deepghs/image_restoration/resolve/main/NAFNet-GoPro-width64.onnx
+            license: https://raw.githubusercontent.com/megvii-research/NAFNet/main/LICENSE
     steps:
       # A tag can move without the weights changing - the 2026-12-30 history rewrite
       # re-pointed weights-v1 at a new commit. Republishing then is not a failure of

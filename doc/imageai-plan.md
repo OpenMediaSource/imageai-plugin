@@ -25,7 +25,7 @@
 |---|---|---|---|---|
 | AI 超分 2× / 4× | `IVP_OP_AI_SUPERRES` = 11 | Real-ESRGAN（4×）、Swin2SR（2×）、Real-CUGAN | BSD-3-Clause、Apache-2.0、MIT | 已装两个真实权重；与 Anime4K 超分并列，由用户选后端 |
 | AI 去噪 | `IVP_OP_AI_DENOISE` = 13 | SCUNet-PSNR（1:1）、NAFNet | Apache-2.0、逐个核对 | 输入输出同尺寸；接缝与幅度口径见 §24.14 |
-| AI 修复 | `IVP_OP_AI_RESTORE` = 12 | 同族但按修复目标训练/导出的权重（SCUNet color、NAFNet-deblock 类） | 逐个核对 | 也是 1:1 输出，代码路径与去噪相同；差别只在权重与质量基线 |
+| AI 修复 | `IVP_OP_AI_RESTORE` = 12 | NAFNet-GoPro（1:1 去模糊，已装）；SCUNet color / NAFNet-deblock 类待补 | MIT、逐个核对 | 也是 1:1 输出，代码路径与去噪相同；差别只在权重与质量基线。**对含噪输入会失控**，先走去噪（§26.2） |
 
 不在范围、仅保留 opcode 占位（调用一律 `UNSUPPORTED`）：`IVP_OP_AI_MATTING` = 14、
 `IVP_OP_AI_INPAINT` = 15、`IVP_OP_AI_SEGMENT` = 16、`IVP_OP_AI_CAPTION` = 17。理由见 §25.2：
@@ -1153,9 +1153,10 @@ Input shape:{1,180,10816}, requested shape:{1,180,99,99}
 | `realesrgan-x4.onnx` | 63.9 MiB | B —— 曾走 A（见 §24.7），2026-12-30 从历史移除后与 `swin2sr` 同一通道 |
 | `swin2sr-x2.onnx` | 51.9 MiB | B |
 | `scunet-psnr.onnx` | 87.0 MiB | B —— 第一个真实去噪权重（§24.10），Apache-2.0 正文随包 |
+| `nafnet-gopro.onnx` | 262.6 MiB | B —— 第一个修复（restore）权重（§26），MIT，`weights-v4` |
 | fp16 / q4 / q4f16 / uint8 / bnb4 量化版 | 15–32 MB | B，且各自独立 `id`（量化改精度口径，不能同 id 换文件） |
 
-仓库里现在一个二进制都没有：`model/` 只有 `models.conf` 与两份许可正文（BSD-3-Clause、Apache-2.0）。`git count-objects -vH` 的 `size` 由 80.15 MiB 降到约 5 MiB（§24.7 实测）。
+仓库里现在一个二进制都没有：`model/` 只有 `models.conf` 与三份许可正文（BSD-3-Clause、Apache-2.0 ×2）。`git count-objects -vH` 的 `size` 由 80.15 MiB 降到约 5 MiB（§24.7 实测）。
 
 ### 24.3 B 通道怎么工作
 
@@ -1591,3 +1592,66 @@ CI 只测无引擎配置，等于「用没测过的路径发版」。改完 run 
 仍未验证的一点要说清楚：**`release.yml` 本身没跑过**——它只在 tag 推送或手动 dispatch 时触发，
 而 dispatch 需要人在 Actions 页点。要真验证只能先 bump 版本再打一个 tag；在这之前，四平台打包
 的步骤是照 CI 里已绿的步骤搬的，逻辑一致但没有端到端跑过一次。
+
+## 26. 修复（restore）的第一个真实权重：NAFNet-GoPro（2026-12-31）
+
+`--op restore` 到这一轮之前只有管线（opcode 12、能力位、`ai.restore` perf 名、`ai_compare --op
+restore`），没有任何权重能让它真跑。本轮补上，但先踩掉了一个方法论问题，值得写在最前面。
+
+### 26.1 用合成夹具量质量，会得出完全相反的结论
+
+第一轮评估用的是仓库里的 `ref320.ppm`，结论是「四个候选全是坏的」：NAFNet-GoPro 在 clean 输入
+上只有 31.7 dB，喂 sigma-10 噪声时输出范围炸到 **-8931..+12343**；连已经验证过的 SCUNet-PSNR
+在同一套探针里也只剩 5.16 dB。
+
+问题不在模型，在夹具：`ref128/192/320/480/512.ppm` 是给分块回归用的高频合成图案，对任何复原网络
+都等价于「满幅噪声」。换成真实照片的裁切（`tmp-swin/bridge960.ppm` 居中裁 320×320）后，同一套
+探针立刻给出正常数字：SCUNet-PSNR clean 40.5 dB、sigma-10 噪声 +11.2 dB。
+
+**所以质量评估只能用真实图像**；合成夹具只能证明分块算术与逐字节一致，证明不了模型好坏。
+
+### 26.2 四个候选，同一张真实照片裁切（320×320，`--inset` 不参与本节）
+
+| 候选 | clean | blur σ2 | blur σ3 | noise σ5 | noise σ10 | blur σ3+noise σ5 |
+|---|---|---|---|---|---|---|
+| 输入基线 | 99.00 | 32.08 | 29.17 | 34.10 | 28.12 | 27.95 |
+| scunet-psnr（已在用，denoise） | 40.54 | 31.84 (−0.24) | 29.07 (−0.10) | 40.19 (**+6.08**) | 39.35 (**+11.23**) | 29.04 (+1.08) |
+| scunet-gan | 39.39 | 31.42 (−0.66) | 28.81 (−0.36) | 38.63 (+4.53) | 37.83 (+9.71) | 28.73 (+0.78) |
+| nafnet-sidd-w64 | 39.94 | 31.27 (−0.80) | 28.78 (−0.39) | 37.04 (+2.94) | 33.34 (+5.22) | 28.45 (+0.50) |
+| nafnet-gopro-w64 | 45.90 | 30.60 (−1.47) | 30.67 (**+1.50**) | **5.78** (−28.33) | **5.75** (−22.37) | **5.21** (−22.74) |
+
+（数字是 PSNR/SSIM 里的 PSNR，dB；括号是相对输入的增益。探针脚本走 onnxruntime 直连，输入
+[0,1] NCHW，与插件 `backend_ort.cpp` 的预处理一致。）
+
+三件事由此定下来：
+
+1. **去噪这条路已经有更好的选择**：σ10 上 SCUNet-PSNR +11.2 dB，比 NAFNet-SIDD 的 +5.2 和
+   SCUNet-GAN 的 +9.7 都强。所以 SIDD/GAN 两个候选不再考虑——它们只能做「第二个去噪权重」，
+   而 `restore` 需要的不是这个。
+2. **只有 NAFNet-GoPro 带来了新能力**：σ3 模糊 +1.50 dB，clean 上 45.9 dB（近似恒等，说明它
+   不会破坏清晰图）。这就是 `restore` 该有的语义：1:1 去模糊式修复。
+3. **它有一个致命边界：不能碰噪声**。sigma-5 就掉到 5.78 dB，输出范围 -6768..+8688（clean 与
+   blur 时都在 -0.1..1.1），即网络在训练域外直接失控，不是「效果差一点」而是「结果不可用」。
+
+### 26.3 分块口径（实测，不是套用别的权重）
+
+| 项 | 结论 |
+|---|---|
+| 对齐 | 画布必须是 **8 的倍数**：100×100 被拒（`not a multiple of the model's 8 px alignment`），96/112/128/144/160 都能跑 |
+| 画布与缝合 | `tile 128 / halo 16`（画布 160）在真实照片上 mean 0.886 step、worst 40 step；画布 96→worst 42、112→38、128→62、144→30，**都不收敛**，因为 SCA 是全局池化 |
+| halo 加大的收益 | 没有：halo 48 的 worst 37，halo 16 的 worst 42，mean 反而从 1.010 升到 2.633。清单因此取 16，并在 `receptive = global` 里写明原因 |
+| 峰值工作集 | 画布 160 峰值 **570 MB**；画布 336 峰值 658 MB（本机，进程峰值） |
+| 每块耗时 | 只跟画布面积有关：画布 160 在真实照片上 **343 ms/块**（320×320 图 9 块 3.1 s，整图一遍 1.6 s） |
+
+据此写进 `model/models.conf`：`tile 128 / overlap 16 / align 8 / vram_mb 1024 /
+receptive global / backends cpu`。DML 未验证，按既有口径只声明 cpu——SCUNet 就是在 DML 上崩过
+（§24.13），没测过的后端不声明。
+
+### 26.4 交付与它写明的限制
+
+- 权重 275 371 113 B、sha256 `00c0729…4330cd`，MIT（上游 `megvii-research/NAFNet`），走
+  `weights-v4` 发布；`weights.yml` 里加了条目，许可正文在打包时从上游 LICENSE 取。
+- `models.conf` 的注释里写清「噪声输入先用 denoise」——清单表达不了这条，所以写进注释与本节。
+  这是本轮唯一一个「交付了但用户必须知道边界」的东西，藏起来比不上架更糟。
+- `model/LICENSE-swin2sr.txt` 补齐（Apache-2.0 正文，与 `LICENSE-scunet.txt` 同一份文本，
+  11409 B），`.gitignore` 的白名单加了一项。

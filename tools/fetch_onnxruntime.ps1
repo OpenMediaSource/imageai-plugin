@@ -12,6 +12,12 @@
 #   pwsh tools/fetch_onnxruntime.ps1 -Provider dml -Destination third_party/onnxruntime-dml
 #   pwsh tools/fetch_onnxruntime.ps1 -Version 1.24.4 -Provider dml -DmlVersion 1.15.4
 #       -Destination third_party/onnxruntime-dml-1244
+#   pwsh tools/fetch_onnxruntime.ps1 -Platform linux-arm64   # third_party/onnxruntime-linux-arm64
+#
+# Only the win-x64 trees are vendored (they are what a clone needs to build here).
+# Every other platform is fetched at build time into a platform-named folder that
+# .gitignore keeps untracked, so fetching linux-arm64 can never overwrite the
+# committed Windows tree - that would silently break every local build.
 #
 # -Provider dml pulls microsoft.ml.onnxruntime.directml instead: a different
 # runtime file, the same headers. The plugin picks up DirectML from whatever
@@ -23,7 +29,7 @@
 
 param(
     [string]$Version = "1.20.1",
-    [ValidateSet("win-x64", "linux-x64")]
+    [ValidateSet("win-x64", "win-arm64", "linux-x64", "linux-arm64")]
     [string]$Platform = "win-x64",
     [ValidateSet("cpu", "dml")]
     [string]$Provider = "cpu",
@@ -41,8 +47,11 @@ if (-not $PSBoundParameters.ContainsKey("Destination"))
 {
     # The two providers are separate runtime files; keeping them in separate
     # directories means a build can be pointed at either without overwriting the
-    # one the other configuration is using.
-    $folder = if ($Provider -eq "dml") { "onnxruntime-dml" } else { "onnxruntime" }
+    # one the other configuration is using. Only the win-x64 trees are vendored,
+    # so every other platform gets its own folder and stays untracked.
+    $folder = if ($Provider -eq "dml") { "onnxruntime-dml" }
+              elseif ($Platform -eq "win-x64") { "onnxruntime" }
+              else { "onnxruntime-$Platform" }
     $Destination = Join-Path $root "third_party\$folder"
 }
 
@@ -117,4 +126,6 @@ if ($Provider -eq "dml")
 "$package $Version $Platform" | Set-Content -LiteralPath (Join-Path $Destination "VERSION") -Encoding utf8
 
 Write-Host "onnx runtime $Version ($Platform, $Provider) -> $Destination"
-Get-ChildItem -Path $Destination -Filter "*.dll" | ForEach-Object { "  $($_.Name)" }
+Get-ChildItem -Path $Destination -File |
+    Where-Object { $_.Name -like "*.dll" -or $_.Name -like "*.so*" } |
+    ForEach-Object { "  $($_.Name)" }

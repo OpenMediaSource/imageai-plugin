@@ -25,6 +25,10 @@ resource/outImage/
 # tools/fetch_onnxruntime.ps1 still rewrites them when upgrading a provider.
 #third_party/onnxruntime/
 #third_party/onnxruntime-dml/
+# Every other platform fetches its own tree at build time (doc/imageai-plan.md
+# §25.3); those trees carry a platform-suffixed name and are never tracked.
+third_party/onnxruntime-linux-*/
+third_party/onnxruntime-win-arm64/
 
 # editor / tooling
 .vs/

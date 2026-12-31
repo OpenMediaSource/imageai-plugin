@@ -43,7 +43,9 @@ add_subdirectory(${IMAGEAI_SDK_DIR} ${CMAKE_CURRENT_BINARY_DIR}/image-plugin-sdk
 # Optional on purpose: the registry, the tiling math and the wire protocol must
 # build and test on a machine that has no runtime, and every AI call then answers
 # IVP_STATUS_NOT_AVAILABLE instead of failing to link. Tools/fetch_onnxruntime.ps1
-# populates the default location. The runtime is never vendored in git.
+# populates the default location. Only the win-x64 tree is vendored, so a clone
+# builds here with an engine out of the box; the other three platforms fetch
+# theirs at build time (doc/imageai-plan.md §25.3) and pass -DIMAGEAI_ORT_DIR.
 set(IMAGEAI_ORT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime"
     CACHE PATH "ONNX Runtime distribution (headers + runtime library)")
 if(IMAGEAI_ORT_DIR AND EXISTS "${IMAGEAI_ORT_DIR}/include/onnxruntime_cxx_api.h")

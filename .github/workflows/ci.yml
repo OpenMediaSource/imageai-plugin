@@ -3,10 +3,12 @@
 # claims to build.
 #
 # Design notes
-# - Platform matrix: Windows x64, Linux x64 and Linux arm64 (doc/imageai-plan.md
-#   §25); Windows arm64 is the last one, waiting on a runner we can trust. macOS
-#   is out of scope and has no job at all: an advisory job still turned the run
-#   red whenever the runner was cancelled (`continue-on-error` does not cover
+# - Platform matrix: Windows x64, Windows arm64, Linux x64 and Linux arm64
+#   (doc/imageai-plan.md §25). Windows arm64 runs on `windows-11-arm`; if that
+#   runner ever fails, the fix belongs in the workflow, never in silently
+#   dropping the architecture - spec says four platforms.
+#   macOS is out of scope and has no job at all: an advisory job still turned the
+#   run red whenever the runner was cancelled (`continue-on-error` does not cover
 #   cancellation), and a red run has to mean "something this repository supports
 #   broke".
 # - Only win-x64 vendors its runtime. The other platforms fetch theirs at build
@@ -226,4 +228,67 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build-linux-arm64 --output-on-failure
+
+  # Same shape as the Linux arm64 job: the runtime is fetched at build time (only
+  # win-x64 is vendored) and staging is asserted, so a green run cannot come from
+  # the "no engine" configuration. Test fixtures need Python on ARM64, which this
+  # image does not guarantee, so the fixture-dependent checks report as skipped
+  # (imageai_smoke says "no runnable model" instead of failing). The ARM64 numbers
+  # with a real weight still have to be taken outside CI.
+  windows-arm64:
+    name: Windows arm64 / MSVC (engine fetched at build time)
+    runs-on: windows-11-arm
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Verify submodules are initialized
+        shell: pwsh
+        run: |
+          if (git submodule status --recursive | Select-String '^-') {
+            Write-Host "::error::Uninitialized submodules detected"
+            git submodule status --recursive
+            exit 1
+          }
+
+      - name: Fetch the arm64 runtime
+        shell: pwsh
+        run: |
+          ./tools/fetch_onnxruntime.ps1 -Platform win-arm64 `
+            -Destination third_party/onnxruntime-win-arm64
+
+      - name: Restore build tree
+        uses: actions/cache@v4
+        with:
+          path: build-win-arm64
+          key: win-arm64-msvc-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'tools/**', 'tests/**') }}
+          restore-keys: |
+            win-arm64-msvc-
+
+      - name: Configure
+        run: >
+          cmake -S . -B build-win-arm64
+          -G "Visual Studio 17 2022" -A arm64
+          -DIMAGEAI_ORT_DIR=third_party/onnxruntime-win-arm64
+
+      - name: Build
+        run: cmake --build build-win-arm64 --config Release --parallel
+
+      # Without this the job also goes green in the deliberate "no engine"
+      # configuration, which would say nothing about ARM64.
+      - name: Verify the runtime was staged
+        shell: pwsh
+        run: |
+          $found = Get-ChildItem -Path build-win-arm64 -Recurse -Filter onnxruntime.dll |
+            Select-Object -First 1
+          if (-not $found) {
+            Write-Host "::error::No onnxruntime.dll was staged next to the binaries"
+            exit 1
+          }
+          "staged runtime: $($found.FullName)"
+
+      - name: Test
+        run: ctest --test-dir build-win-arm64 -C Release --output-on-failure
 

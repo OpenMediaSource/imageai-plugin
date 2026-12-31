@@ -1667,8 +1667,11 @@ receptive global / backends cpu`。DML 未验证，按既有口径只声明 cpu�
 
 ### 26.4 交付与它写明的限制
 
-- 权重 275 371 113 B、sha256 `00c0729…4330cd`，MIT（上游 `megvii-research/NAFNet`），走
-  `weights-v4` 发布；`weights.yml` 里加了条目，许可正文在打包时从上游 LICENSE 取。
+- 权重 275 371 113 B、sha256 `00c0729…4330cd`，MIT（上游 `megvii-research/NAFNet`）。
+- 已发布：tag `weights-v4`，run `52982177852` 五个 job 全 success，release 里四个包
+  （`weights-nafnet-gopro-1.0.0.zip` 158 499 302 B + 其余三个重打包 + `SHA256SUMS.txt`）。
+  清单的 `url` 仍是 ModelScope（主源），`url_mirror` 指向该 zip。许可正文由打包步骤从上游
+  LICENSE 抓取随包（本机连不上 `raw.githubusercontent.com`，runner 可以）。
 - `models.conf` 的注释里写清「噪声输入先用 denoise」——清单表达不了这条，所以写进注释与本节。
   这是本轮唯一一个「交付了但用户必须知道边界」的东西，藏起来比不上架更糟。
 - `model/LICENSE-swin2sr.txt` 补齐（Apache-2.0 正文，与 `LICENSE-scunet.txt` 同一份文本，

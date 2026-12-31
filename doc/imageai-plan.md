@@ -973,6 +973,18 @@ summary  : 4 row(s), 1 failure(s)
 
 上面 `fixed-up2x` 那一行是为验证 `no fit` 分支临时给夹具加 `vram_mb = 64` 跑出来的（生成脚本里它仍是 0，恢复正常后该行回到 `fits`），否则现有夹具要么能缩到 1 px、要么没估算，这条分支在正常清单里打不到。
 
+真权重上这条分支本来就命中：`model/realesrgan-x4.onnx`（67051789 B，sha256 与清单一致）在 256 MB 下——2026-12-31 实测：
+
+```text
+vram     : 256 MB budget
+real-esrgan-x4plus       superres      4    200    12     no fit     -        -        -      -        - not run
+  budget   : the 256 MB budget sustains 100x100, and this model's canvas is fixed at 224x224, so there is no smaller tile to run; one pass at that canvas needs about 1024 MB
+  error    : tile (0,0) failed: tile 224x224 pads to 224x224 and does not fit the 256 MB budget this request allows; the largest tile that fits at this halo is 100x100
+summary  : 1 row(s), 1 failure(s)
+```
+
+同一个权重给清单里的 1024 MB 则回到 `fits`、1 块（`whole_ms` 是 `0.01` 因为固定画布没有整图参照，`tile_ms 21040.79` 是那一块的真实耗时）。
+
 还有一处口径：**整图参照不带预算**。`whole` 是标尺，不是计划——一行 `64->28` 的预算连整图都装不下，若参照也跟着被拒，行会被标成误导性的 `n/a` 且 `worst`/`mean` 全变 `-`（第一版实现就是这样，160x120 一开 `--vram 16` 立刻复现）。所以 `RunWhole` 用 `max_vram_mb = 0` 的副本，预算只管 `RunTiled`。
 
 ### 22.4 测试
@@ -988,6 +1000,14 @@ summary  : 4 row(s), 1 failure(s)
 | 权重路径不存在 → 仍给 76+ | 未下载的模型也能问出边界，且方向偏保守 |
 | 8×8 tile + 3 MB 预算 → `OUT_OF_MEMORY`，文本含 `budget` 与 `largest tile` | 拒绝发生在分配之前，且报出可容纳边长（halo 钳到 3，补齐 14×14 > 12×12） |
 | 同一 tile + 512 MB 预算 → `OK` | 不是「小卡一律拒绝」 |
+
+`tests/ai_core_test.cpp` 另有 `TestBudgetedCanvasBasis()`：**不依赖任何真实权重**，只把一个 64 MiB 的空文件当权重（估算只用它的字节数），配上 §22 边界表所用的参照形状（`tile 200` + `halo 12`、224 画布、`vram_mb 2048`），把那张表钉成算术回归——清单里这个值后来按 §24.8 重测为 `1024`，表里每一行只等比变小，被测的算术不变：
+
+| 预算 | 期望 | 说明 |
+|---|---|---|
+| `2048` | `0` | 声明画布在声明占用下，不加限制 |
+| `1024` / `512` / `256` | `156` / `106` / `70` | 与 §22 那张边界表逐字相同；换回裸 `tile` 基准会得 `139` / `95` / `62`，本断言就是拦住这种回退 |
+| `256` + `FittedTile(tile 200)` | `0`，`note` 含 `fixed at 224x224` 与 `about 2048 MB` | 固定画布缩不动，只能报画布与单次所需预算 |
 
 ### 22.5 验证
 

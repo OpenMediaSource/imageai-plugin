@@ -1557,3 +1557,37 @@ Windows arm64 的构建随后也落地了，见 §25.6。仍未做的是 Release
 至此四平台在 CI 里都有真实构建：`windows`（matrix，win x64 CPU/DML）、`linux`（无引擎的
 x64 基线）、`linux-arm64`、`windows-arm64`（后两者带引擎 + staging 断言）。`release.yml`
 仍然只发 Windows x64，四平台打包是下一件事。
+
+### 25.7 四平台打包：包里有引擎才算包（2026-12-31）
+
+`release.yml` 从「只发 Win x64」扩到四平台各一个包，加 Win x64 的 DML 变体共五个：
+
+| 包 | 构建机 | 引擎来源 |
+|---|---|---|
+| `imageai-plugin-win-x64-<ver>.zip` / `-dml.zip` | `windows-2022` | 入库的 `third_party/onnxruntime` / `onnxruntime-dml` |
+| `imageai-plugin-win-arm64-<ver>.zip` | `windows-11-arm` | 构建期取 `win-arm64`，并装 ARM64 工具链（§25.6） |
+| `imageai-plugin-linux-x64-<ver>.zip` | `ubuntu-22.04` | 构建期取 `linux-x64` |
+| `imageai-plugin-linux-arm64-<ver>.zip` | `ubuntu-24.04-arm` | 构建期取 `linux-arm64` |
+
+三个坑在这一轮才浮出来：
+
+1. **包里有引擎才算包**。每个打包 job 都多两步断言：构建后 `find`/`Get-ChildItem` 找到
+   `libonnxruntime.so` / `onnxruntime.dll`，出 zip 后再**打开 zip 校验成员**——只有后者才能
+   证明交付物本身带着引擎，而不是构建树里有。一个装上就 `NOT_AVAILABLE` 的包是最差的结果。
+2. **`publish` 的 `needs` 少写了 `verify-version`**。原写法 `needs: windows-package` 却在
+   `if:` 里读 `needs.verify-version.outputs.exists`；按 GitHub 语义，`needs` 之外 job 的输出是
+   空串，空串 `!= 'false'`，等于**每次都跳过发布**。既然要改四平台，就顺手把 `verify-version`
+   加回 `needs` 并写了注释。
+3. **Linux 的载荷不止一个 `.so`**。`cmake/package.cmake` 原来只按名字收 `libonnxruntime.so`，
+   provider 的 `libonnxruntime_providers_shared.so` 会漏掉；改成 `libonnxruntime*.so*` 通配，
+   Windows 侧仍按显式名单（`onnxruntime.dll` / `DirectML.dll` / `providers_shared.dll`）。
+   本地用 `third_party/onnxruntime-linux-arm64` 加一个假插件文件跑 `cmake -P cmake/package.cmake`
+   干跑验证：zip 里两个 `.so` 都在，`SHA256SUMS.txt` 三条。
+
+顺带把 CI 的 Linux x64 改成 matrix（`no engine` + `engine`）：发布包里 x64 Linux 带引擎，而原来
+CI 只测无引擎配置，等于「用没测过的路径发版」。改完 run `0dcad87` 六个 job 全 success，含新的
+`Linux / GCC x64 / engine`。
+
+仍未验证的一点要说清楚：**`release.yml` 本身没跑过**——它只在 tag 推送或手动 dispatch 时触发，
+而 dispatch 需要人在 Actions 页点。要真验证只能先 bump 版本再打一个 tag；在这之前，四平台打包
+的步骤是照 CI 里已绿的步骤搬的，逻辑一致但没有端到端跑过一次。

@@ -973,7 +973,7 @@ budget-fixed-up2x        superres      2     56     4     no fit     -        - 
 summary  : 5 row(s), 1 failure(s)
 ```
 
-`[budget-fixed-up2x]` 之前，这条分支只能靠临时给 `fixed-up2x` 加 `vram_mb` 才打得到（它自己保持 `vram_mb = 0`，`TestFixedShapeHalo` 的 halo 断言不受影响）；现在正常清单就能复现，32x32 也与 `TestBudgetedFixedFixture` 的断言一致。
+`[budget-fixed-up2x]` 之前，这条分支只能靠临时给 `fixed-up2x` 加 `vram_mb` 才打得到（它自己保持 `vram_mb = 0`，`TestFixedShapeHalo` 的 halo 断言不受影响）；现在正常清单就能复现，32x32 也与 `TestBudgetedFixedFixture` 的断言一致。上面两段输出的行数是当时的夹具集（4 / 5 行）；`restore-sharp3` 加进来之后同样的命令是 6 行，多出的那一行与预算无关（`vram_mb = 0`，打印 `fits`），ctest 的断言也已跟着改成 `6 row(s)`。
 
 这张表现在有 ctest 门禁：`ai_compare` 新增 `--synth WxH`（确定性渐变 + 8 px 棋盘，替代 `--in`），于是不需要往仓库塞一张 PPM 也能在 CI 里跑 `--all-models`。登记两项——`imageai_compare_budget_fits`（`--vram 1024`，断言 `5 row(s), 0 failure(s)`）与 `imageai_compare_budget_shrink`（`--vram 16`，断言出现 `64->28`）。`no fit` 那一格没有登记：它要反转退出码（6 表示「有意拒绝」），而 `WILL_FAIL` 会把任何一次 6 都当成通过，所以那一格继续由 `TestBudgetedFixedFixture` 在单测里盯。
 
@@ -1132,7 +1132,7 @@ ORT shrink: 80x60 plan -> tile 28 in 9 tiles, 76800 bytes identical
 | 宿主侧降块契约 | `FittedTile` 三态（0 / >0 / 0+note） | `TestFittedTile` 六个分支 + `TestOrtShrink` 端到端 |
 | 固定画布与 8/64 px 对齐 | `FixedCanvasNote` / `align` 步进 | `TestBudgetedFixedFixture`、`swin2sr` 的 `128->48`、`scunet` 的 64 px「无网格落点」 |
 | 工具可见性 | `ai_compare --vram` 的 `budget` 列（`fits` / `x->y` / `no fit` / `?`） | §22.3 三组实测输出 |
-| CI 门禁 | `imageai_compare_budget_fits` / `_shrink`（`--synth`） | 本机 `ctest` 5/5 |
+| CI 门禁 | `imageai_compare_budget_fits` / `_shrink`（`--synth`） | 本机 `ctest` 6/6 |
 | 真权重 | 三个权重 1024/256 MB 两档 | §22.3 那张三行表 |
 
 **没证的**（写下来免得被当成已证）：一是 **GPU / DML 路径**——本机这份 `onnxruntime.dll` 没有 DML EP，`--backend dml` 每行都在加载处失败（并因此逼出 `?` 这一格）；预算算术与 EP 无关，但「DML 适配器上的真实显存上限是否与 `vram_mb` 同量级」没有实测。二是 **≥4K 幅面**：所有预算实测都在 96×96～192×192，块数最多 192，没有量过大图上的调度开销。三是 **预算 → 耗时曲线**：只有一个固定画布的 9.3 s / 16.8 s 两个点，`vram_mb` 的单位是字节不是秒。

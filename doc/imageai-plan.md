@@ -988,6 +988,16 @@ summary  : 1 row(s), 1 failure(s)
 
 同一个权重给清单里的 1024 MB 则回到 `fits`、1 块（`whole_ms` 是 `0.01` 因为固定画布没有整图参照，`tile_ms 21040.79` 是那一块的真实耗时）。
 
+三个真权重一起看更像这张表的用途（2026-12-31，`--synth 192x192`，权重均按清单 sha256 校验通过；`--max-step 13` 只放宽 tiling 判定，与预算无关）：
+
+| 权重 | `--vram 1024` | `--vram 256` |
+|---|---|---|
+| `real-esrgan-x4plus`（固定 224 画布） | `fits`，1 块，~8.9 s | `no fit`：预算只撑 100×100，单次约需 1024 MB |
+| `swin2sr-x2`（`align = 8`） | `fits`，4 块，`worst 12` / `within --max-step` | `128->48`，16 块，`budget : … aligned to its 8 px canvas grid`，判定不变 |
+| `scunet-psnr`（`align = 64`） | `fits`，4 块，`worst 27` / `differs` | `no fit`：`the 256 MB budget allows 18x18, but this model needs its canvas aligned to 64 px and no smaller tile lands on that grid` |
+
+两件事顺带被证实：一是 `align` 与预算能共存——`swin2sr` 的 `128->48` 是「先按预算缩、再落到 8 px 网格」的结果，16 块仍 `within --max-step`；二是 `scunet` 的 64 px 对齐可能让「有解」变成「无解」，此时给的是「缩到 18 却没有网格落点」而不是一个会被拒的 tile。`swin2sr` 的 `worst 12` 与 `scunet` 的 `worst 27` 是这两个权重自身的分块特性（§24.8/§24.10 已记），与预算无关。
+
 还有一处口径：**整图参照不带预算**。`whole` 是标尺，不是计划——一行 `64->28` 的预算连整图都装不下，若参照也跟着被拒，行会被标成误导性的 `n/a` 且 `worst`/`mean` 全变 `-`（第一版实现就是这样，160x120 一开 `--vram 16` 立刻复现）。所以 `RunWhole` 用 `max_vram_mb = 0` 的副本，预算只管 `RunTiled`。
 
 ### 22.4 测试

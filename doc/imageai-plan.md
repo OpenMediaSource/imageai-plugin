@@ -948,6 +948,33 @@ budget   : the 256 MB budget sustains 70x70, and this model's canvas is fixed at
 
 不给 `--vram` 时这两行都不出现，输出与之前逐字节一致——这条是给「同一台机器换预算做对比」用的，不是新的默认噪音。
 
+`--all-models` 给了 `--vram` 时，表头多一列 `budget`，一列读完「哪些权重能进小卡、进了要缩多少块」：
+
+| `budget` 单元格 | 含义 |
+|---|---|
+| `fits` | 按声明 tile 一次就能装进预算，计划没被改 |
+| `64->28` | 「要的 → 实际能给的」内尺寸，宿主按 28 重排（`tiles` 随之变多） |
+| `no fit` | 缩不动（固定画布、或缩到没有内块），该行不跑；下面两行分别给 `budget` 原因和插件原文 |
+
+`no fit` 行仍按表格宽打印（`tiles`/`whole_ms`/`tile_ms`/`worst`/`mean` 打 `-`、`tiling` 打 `not run`），这样列不歪、`failure(s)` 与退出码照旧算失败。16 MB 下用夹具（`tests/models`）实测：
+
+```text
+vram     : 16 MB budget
+model                    op        scale   tile  halo     budget tiles whole_ms  tile_ms  worst     mean tiling
+tile-up2x                superres      2     64     4       fits     6     1.66     0.41      0    0.000 exact
+denoise-gauss3           denoise       1    256     8       fits     1     1.00     3.28      0    0.000 exact
+fixed-up2x               superres      2     48     8     no fit     -        -        -      -        - not run
+  budget   : model 'fixed-up2x' needs a halo of 26 to reach its fixed input 64x64, and that leaves tile 12x12 no interior pixels; use a larger tile
+  error    : tile (0,0) failed: tile 64x64 pads to 64x64 and does not fit the 16 MB budget this request allows; the largest tile that fits at this halo is 28x28
+budget-up2x              superres      2     28     4     64->28    30    34.94     0.29      0    0.000 exact
+  budget   : tile 64 shrinks to 28 to fit the 16 MB budget
+summary  : 4 row(s), 1 failure(s)
+```
+
+上面 `fixed-up2x` 那一行是为验证 `no fit` 分支临时给夹具加 `vram_mb = 64` 跑出来的（生成脚本里它仍是 0，恢复正常后该行回到 `fits`），否则现有夹具要么能缩到 1 px、要么没估算，这条分支在正常清单里打不到。
+
+还有一处口径：**整图参照不带预算**。`whole` 是标尺，不是计划——一行 `64->28` 的预算连整图都装不下，若参照也跟着被拒，行会被标成误导性的 `n/a` 且 `worst`/`mean` 全变 `-`（第一版实现就是这样，160x120 一开 `--vram 16` 立刻复现）。所以 `RunWhole` 用 `max_vram_mb = 0` 的副本，预算只管 `RunTiled`。
+
 ### 22.4 测试
 
 `tests/ai_core_test.cpp` 新增 `TestBudgetedTile()`（复用既有夹具：`tile = 128`、`vram_mb = 512`、权重 4 KB）：

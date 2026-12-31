@@ -53,7 +53,10 @@
 // with sixteen).
 //
 // --all-models is the same check for every installed model and every op it
-// declares, as one table: the per-model seam guarantee, in one command.
+// declares, as one table: the per-model seam guarantee, in one command. Add
+// --vram and the table grows one `budget` column - `64->28` when the plan had to
+// be cut, `no fit` when the model cannot be shrunk at all - so which weights
+// survive a small card is one glance instead of one run per candidate.
 //
 // --vram MB is the host's budget, and it caps the tile: the manifest's `vram_mb`
 // is the model's estimate at its own `tile`, so the activations scale with area and
@@ -1355,9 +1358,20 @@ int main(int argc, char** argv)
     {
         std::printf("image    : %s %dx%d\n", options.in.c_str(), clean.width, clean.height);
         std::printf("backends : 0x%x (requested %s)\n", backends, options.backend.c_str());
-        std::printf("%-24s %-9s %5s %6s %5s %5s %8s %8s %6s %8s %s\n", "model", "op",
-            "scale", "tile", "halo", "tiles", "whole_ms", "tile_ms", "worst", "mean",
-            "tiling");
+        // The budget only earns a column when one was asked for: a default run has to
+        // stay byte-identical to what it printed before `--vram` existed, and a column
+        // of dashes is noise in every table that never sets a budget.
+        const bool budgeted = options.vram > 0;
+        if (budgeted)
+            std::printf("vram     : %d MB budget\n", options.vram);
+        if (budgeted)
+            std::printf("%-24s %-9s %5s %6s %5s %10s %5s %8s %8s %6s %8s %s\n", "model",
+                "op", "scale", "tile", "halo", "budget", "tiles", "whole_ms", "tile_ms",
+                "worst", "mean", "tiling");
+        else
+            std::printf("%-24s %-9s %5s %6s %5s %5s %8s %8s %6s %8s %s\n", "model", "op",
+                "scale", "tile", "halo", "tiles", "whole_ms", "tile_ms", "worst", "mean",
+                "tiling");
         int failures = 0;
         int rows = 0;
         for (const ImageAI::ModelSpec& model : registry.All())
@@ -1385,6 +1399,10 @@ int main(int argc, char** argv)
                 int halo = 0;
                 std::string planNote;
                 std::string budgetNote;
+                // Mirrors ResolvePlan's own default, so the shrink can be shown as
+                // "asked for -> got" instead of only "got".
+                const int requested = options.tile > 0 ? options.tile
+                    : (local.tileSize > 0 ? static_cast<int>(local.tileSize) : 256);
                 ResolvePlan(options, local, *backend, tile, halo, planNote, budgetNote);
 
                 IvpAiConfig config{};
@@ -1396,10 +1414,15 @@ int main(int argc, char** argv)
                 config.max_vram_mb = options.vram;
 
                 // A fixed-shape export has no whole-image reference; the row still
-                // belongs in the table, marked so nobody reads "n/a" as a pass.
+                // belongs in the table, marked so nobody reads "n/a" as a pass. The
+                // reference itself is deliberately run without the budget: it is the
+                // yardstick the tiled pass is compared against, and a budget that
+                // covers one tile of a plan cannot also cover the whole image.
+                IvpAiConfig wholeConfig = config;
+                wholeConfig.max_vram_mb = 0;
                 Image whole;
                 double wholeMs = 0.0;
-                const bool haveWhole = RunWhole(ops[k], config, local, *backend, input,
+                const bool haveWhole = RunWhole(ops[k], wholeConfig, local, *backend, input,
                     scale, whole, wholeMs, error);
                 Image tiled;
                 int tiles = 0;
@@ -1407,8 +1430,24 @@ int main(int argc, char** argv)
                 if (!RunTiled(ops[k], config, local, *backend, input, scale, tile, halo,
                         tiled, tiles, tileMs, error))
                 {
-                    std::printf("%-24s %-9s failed: %s\n", local.id.c_str(), names[k],
-                        error.c_str());
+                    // A budgeted table keeps the row shape so the `budget` column stays
+                    // scannable: "no fit" means the plugin refused a plan this model
+                    // cannot shrink, and the two lines under it carry its numbers and
+                    // the reason. Everything else falls back to the one-line form.
+                    if (budgeted)
+                    {
+                        std::printf("%-24s %-9s %5d %6d %5d %10s %5s %8s %8s %6s %8s %s\n",
+                            local.id.c_str(), names[k], scale, tile, halo,
+                            budgetNote.empty() ? "?" : "no fit", "-", "-", "-", "-", "-",
+                            "not run");
+                        if (!budgetNote.empty())
+                            std::printf("  budget   : %s\n", budgetNote.c_str());
+                        std::printf("  error    : %s\n", error.c_str());
+                        ++rows;
+                    }
+                    else
+                        std::printf("%-24s %-9s failed: %s\n", local.id.c_str(), names[k],
+                            error.c_str());
                     ++failures;
                     continue;
                 }
@@ -1435,10 +1474,26 @@ int main(int argc, char** argv)
                         : (options.maxStep >= 0 && counts.worstStep <= options.maxStep
                                   ? "within --max-step"
                                   : "differs");
-                std::printf("%-24s %-9s %5d %6d %5d %5d %8.2f %8.2f %6s %8s %s\n",
-                    local.id.c_str(), names[k], scale, tile, halo, tiles, wholeMs,
-                    tiles > 0 ? tileMs / tiles : 0.0, worst.c_str(), mean.c_str(),
-                    tiling.c_str());
+                // The one column the budget adds: a number pair means the plan was cut
+                // to fit and the row still ran; "no fit" means this model cannot be
+                // shrunk at all, so the row fails and the note under it says what
+                // budget it would need. A 2x2 table of those two states is what tells
+                // a reader which weights survive a small card before running anything.
+                std::string budgetCell = "-";
+                if (budgeted)
+                    budgetCell = tile != requested
+                        ? std::to_string(requested) + "->" + std::to_string(tile)
+                        : (budgetNote.empty() ? "fits" : "no fit");
+                if (budgeted)
+                    std::printf("%-24s %-9s %5d %6d %5d %10s %5d %8.2f %8.2f %6s %8s %s\n",
+                        local.id.c_str(), names[k], scale, tile, halo, budgetCell.c_str(),
+                        tiles, wholeMs, tiles > 0 ? tileMs / tiles : 0.0, worst.c_str(),
+                        mean.c_str(), tiling.c_str());
+                else
+                    std::printf("%-24s %-9s %5d %6d %5d %5d %8.2f %8.2f %6s %8s %s\n",
+                        local.id.c_str(), names[k], scale, tile, halo, tiles, wholeMs,
+                        tiles > 0 ? tileMs / tiles : 0.0, worst.c_str(), mean.c_str(),
+                        tiling.c_str());
                 if (!budgetNote.empty())
                     std::printf("  budget   : %s\n", budgetNote.c_str());
                 ++rows;

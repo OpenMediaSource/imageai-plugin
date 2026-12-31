@@ -19,7 +19,12 @@
 //              [--max-step N]
 //   ai_compare --in photo.ppm --scan-halo [--tile N] [--model ID] [--max-step N]
 //   ai_compare --in photo.ppm --all-models [--backend ...]
+//   ai_compare --synth 96x64 --all-models [--vram MB]
 //   ai_compare --self-test
+//
+// --synth WxH replaces --in with a deterministic gradient-and-checker pattern. It
+// exists for ctest: the all-models table is where the budget column and its shrunk
+// plan show up, and gating it should not require committing a photograph.
 //
 // --noise adds Gaussian noise (sigma in 8-bit levels, deterministic per --seed)
 // and then compares the result against the *clean* source, so the printed PSNR
@@ -114,8 +119,33 @@ struct Image
     }
 };
 
-// P6 only: comments allowed, maxval must be 255. Enough for a photo round trip
-// and small enough to read in one go.
+// A deterministic pattern for the runs that need *an* image but not a photograph:
+// ctest drives the all-models table from it, so the budget column and the `no fit`
+// row are gated without committing a PPM. The content is a diagonal gradient plus a
+// fixed-offset checker, so a tiling seam or a transposed axis shows up in the byte
+// counts instead of hiding inside flat grey.
+Image SynthImage(int width, int height)
+{
+    Image image;
+    image.width = std::max(1, width);
+    image.height = std::max(1, height);
+    image.rgba.resize(static_cast<std::size_t>(image.width) * image.height * 4);
+    for (int y = 0; y < image.height; ++y)
+    {
+        unsigned char* pixel = image.row(y);
+        for (int x = 0; x < image.width; ++x, pixel += 4)
+        {
+            const int check = ((x / 8) + (y / 8)) & 1;
+            pixel[0] = static_cast<unsigned char>((x * 255 / image.width) ^ (check ? 0x40 : 0));
+            pixel[1] = static_cast<unsigned char>((y * 255 / image.height) ^ (check ? 0x40 : 0));
+            pixel[2] = static_cast<unsigned char>(((x + y) * 255 / (image.width + image.height)));
+            pixel[3] = 255;
+        }
+    }
+    return image;
+}
+
+// The input is either a file or, when `--synth` was given, the generated pattern.
 bool ReadPpm(const std::string& path, Image& image, std::string& error)
 {
     std::ifstream file(path, std::ios::binary);
@@ -983,7 +1013,28 @@ struct Options
     bool allModels = false;
     bool fp16 = false;
     bool selfTest = false;
+    // `--synth WxH` stands in for `--in` when there is no photograph to read: the
+    // ctest entries for the all-models table need a reproducible input, and a
+    // committed PPM would be a second fixture to keep in step with the first.
+    int synthWidth = 0;
+    int synthHeight = 0;
 };
+
+bool ReadInput(const Options& options, Image& image, std::string& error)
+{
+    if (options.synthWidth > 0 && options.synthHeight > 0)
+    {
+        image = SynthImage(options.synthWidth, options.synthHeight);
+        return true;
+    }
+    return ReadPpm(options.in, image, error);
+}
+
+const char* InputLabel(const Options& options)
+{
+    return (options.synthWidth > 0 && options.synthHeight > 0) ? "<synthetic>"
+                                                              : options.in.c_str();
+}
 
 bool IsKnownOp(const std::string& op)
 {
@@ -1029,6 +1080,19 @@ bool ParseArgs(int argc, char** argv, Options& options)
             options.allModels = true;
         else if (std::strcmp(argv[i], "--self-test") == 0)
             options.selfTest = true;
+        else if (std::strcmp(argv[i], "--synth") == 0 && hasNext)
+        {
+            int width = 0;
+            int height = 0;
+            if (std::sscanf(argv[++i], "%dx%d", &width, &height) != 2 || width <= 0 ||
+                height <= 0)
+            {
+                std::fprintf(stderr, "ai_compare: --synth needs WxH, for example 96x64\n");
+                return false;
+            }
+            options.synthWidth = width;
+            options.synthHeight = height;
+        }
         else
         {
             std::fprintf(stderr, "ai_compare: unknown argument %s\n", argv[i]);
@@ -1039,9 +1103,9 @@ bool ParseArgs(int argc, char** argv, Options& options)
     // themselves, so the usual required arguments do not apply to it.
     if (options.selfTest)
         return true;
-    if (options.in.empty())
+    if (options.in.empty() && (options.synthWidth <= 0 || options.synthHeight <= 0))
     {
-        std::fprintf(stderr, "ai_compare: --in <photo.ppm> is required\n");
+        std::fprintf(stderr, "ai_compare: --in <photo.ppm> or --synth WxH is required\n");
         return false;
     }
     if (!IsKnownOp(options.op))
@@ -1327,7 +1391,7 @@ int main(int argc, char** argv)
 
     std::string error;
     Image clean;
-    if (!ReadPpm(options.in, clean, error))
+    if (!ReadInput(options, clean, error))
     {
         std::fprintf(stderr, "ai_compare: %s\n", error.c_str());
         return 2;
@@ -1356,7 +1420,7 @@ int main(int argc, char** argv)
     // --- every model, every op it declares, one table -----------------------
     if (options.allModels)
     {
-        std::printf("image    : %s %dx%d\n", options.in.c_str(), clean.width, clean.height);
+        std::printf("image    : %s %dx%d\n", InputLabel(options), clean.width, clean.height);
         std::printf("backends : 0x%x (requested %s)\n", backends, options.backend.c_str());
         // The budget only earns a column when one was asked for: a default run has to
         // stay byte-identical to what it printed before `--vram` existed, and a column
@@ -1545,7 +1609,7 @@ int main(int argc, char** argv)
         config.overlap = -1;
         config.max_vram_mb = options.vram;
 
-        std::printf("image    : %s %dx%d\n", options.in.c_str(), clean.width, clean.height);
+        std::printf("image    : %s %dx%d\n", InputLabel(options), clean.width, clean.height);
         std::printf("model    : %s scale=%d tile=%d, searching halo 0..%d\n",
             model->id.c_str(), scale, tile, maxHalo);
         if (!budgetNote.empty())
@@ -1648,13 +1712,13 @@ int main(int argc, char** argv)
     config.overlap = -1;
     config.max_vram_mb = options.vram;
 
-    std::printf("image    : %s %dx%d\n", options.in.c_str(), clean.width, clean.height);
+    std::printf("image    : %s %dx%d\n", InputLabel(options), clean.width, clean.height);
     std::printf("model    : %s scale=%d tile=%d halo=%d (%s)\n", model->id.c_str(),
         model->scale, static_cast<int>(model->tileSize), static_cast<int>(model->overlap),
         model->license.c_str());
     if (closedLoop)
         std::printf("input    : closed loop, %dx%d downscaled %dx from %s\n",
-            input.width, input.height, scale, options.in.c_str());
+            input.width, input.height, scale, InputLabel(options));
     std::printf("plan     : op %s, tile %d, halo %d, backend %s%s%s\n", options.op.c_str(),
         tile, halo, options.backend.c_str(),
         options.fp16 ? ", fp16" : "",

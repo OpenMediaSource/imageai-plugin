@@ -974,6 +974,8 @@ summary  : 5 row(s), 1 failure(s)
 
 `[budget-fixed-up2x]` 之前，这条分支只能靠临时给 `fixed-up2x` 加 `vram_mb` 才打得到（它自己保持 `vram_mb = 0`，`TestFixedShapeHalo` 的 halo 断言不受影响）；现在正常清单就能复现，32x32 也与 `TestBudgetedFixedFixture` 的断言一致。
 
+这张表现在有 ctest 门禁：`ai_compare` 新增 `--synth WxH`（确定性渐变 + 8 px 棋盘，替代 `--in`），于是不需要往仓库塞一张 PPM 也能在 CI 里跑 `--all-models`。登记两项——`imageai_compare_budget_fits`（`--vram 1024`，断言 `5 row(s), 0 failure(s)`）与 `imageai_compare_budget_shrink`（`--vram 16`，断言出现 `64->28`）。`no fit` 那一格没有登记：它要反转退出码（6 表示「有意拒绝」），而 `WILL_FAIL` 会把任何一次 6 都当成通过，所以那一格继续由 `TestBudgetedFixedFixture` 在单测里盯。
+
 真权重上这条分支本来就命中：`model/realesrgan-x4.onnx`（67051789 B，sha256 与清单一致）在 256 MB 下——2026-12-31 实测：
 
 ```text

@@ -186,6 +186,22 @@ if(IMAGEAI_BUILD_TESTS)
         add_executable(imageai_compare tools/ai_compare.cpp)
         target_link_libraries(imageai_compare PRIVATE imageai_core)
         imageai_stage_runtime(imageai_compare)
+
+        # A refusal is a legitimate table row, not a test failure, so the `no fit`
+        # case is gated by `TestBudgetedFixedFixture` in the unit test instead: CTest
+        # would have to invert the exit code, which makes any six exit look like a
+        # pass. These two entries cover the other two cells - `fits` and the shrunk
+        # plan (`64->28`) - where exit 0 is the honest expectation.
+        add_test(NAME imageai_compare_budget_fits
+            COMMAND imageai_compare --synth 96x64 --all-models --vram 1024)
+        set_tests_properties(imageai_compare_budget_fits PROPERTIES
+            ENVIRONMENT "IMAGEAI_MODELS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/models"
+            PASS_REGULAR_EXPRESSION "5 row\\(s\\), 0 failure\\(s\\)")
+        add_test(NAME imageai_compare_budget_shrink
+            COMMAND imageai_compare --synth 96x64 --all-models --vram 16)
+        set_tests_properties(imageai_compare_budget_shrink PROPERTIES
+            ENVIRONMENT "IMAGEAI_MODELS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/models"
+            PASS_REGULAR_EXPRESSION "64->28")
     endif()
 endif()
 

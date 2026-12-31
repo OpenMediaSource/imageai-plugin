@@ -267,6 +267,28 @@ jobs:
           restore-keys: |
             win-arm64-msvc-
 
+      # The windows-11-arm image ships no Visual Studio - the configure failure's
+      # own annotation says "could not find any instance of Visual Studio" - so the
+      # ARM64 toolset is installed here. The bootstrapper is x86 and runs under
+      # ARM64 Windows' x86 emulation. Slow (a few GB), which is the price of the
+      # architecture being in the matrix at all.
+      - name: Install the ARM64 build tools
+        shell: pwsh
+        run: |
+          $bootstrapper = Join-Path $env:RUNNER_TEMP 'vs_BuildTools.exe'
+          Invoke-WebRequest 'https://aka.ms/vs/17/release/vs_BuildTools.exe' `
+            -OutFile $bootstrapper -TimeoutSec 600
+          $proc = Start-Process -FilePath $bootstrapper -Wait -PassThru -ArgumentList @(
+            '--quiet', '--wait', '--norestart', '--nocache',
+            '--add', 'Microsoft.VisualStudio.Workload.VCTools',
+            '--add', 'Microsoft.VisualStudio.Component.VC.Tools.arm64',
+            '--includeRecommended')
+          "installer exit: $($proc.ExitCode)"
+          if ($proc.ExitCode -ne 0) {
+            Write-Host "::error::Visual Studio Build Tools install failed with exit $($proc.ExitCode)"
+            exit 1
+          }
+
       # The windows-11-arm image is younger than the x64 one, so what it actually
       # carries is printed before anything depends on it. Job logs need a token;
       # check annotations do not, which is why a failure below also lands there.

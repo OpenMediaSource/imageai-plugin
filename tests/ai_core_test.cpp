@@ -1221,6 +1221,113 @@ private:
     int side_;
 };
 
+// §22's boundary table is arithmetic, not a measurement, so it can be pinned with no
+// weights on disk: hand BudgetedTileLimit the reference shape that table was written
+// against (a 200 declared tile with a 12 halo, 2048 MB measured at that padded 224
+// canvas, a 64 MiB weight file) and the four documented budgets must come back as they
+// were written down - 2048 accepted, then 156 / 106 / 70. Scaling from the bare 200
+// instead of the padded 224 would answer 139 / 95 / 62, which is the fixed-shape
+// under-count this test exists to keep out. The manifest's own figure has since been
+// re-measured to 1024 MB (§24.8), which changes every row of the table by the same
+// factor and none of the arithmetic under test.
+void TestBudgetedCanvasBasis()
+{
+    // Only the weight file's *size* enters the estimate (it is subtracted from the
+    // budget), so an empty file of the right length stands in for the 67 MB ONNX.
+    std::error_code failed;
+    const std::filesystem::path anchor =
+        std::filesystem::temp_directory_path(failed) / "imageai-budget-anchor.onnx";
+    CHECK(!failed);
+    if (failed)
+        return;
+    {
+        std::ofstream create(anchor, std::ios::binary);
+        CHECK(create.good());
+    }
+    std::filesystem::resize_file(anchor, 64ull * 1024ull * 1024ull, failed);
+    CHECK(!failed);
+
+    ImageAI::ModelSpec model{};
+    model.id = "budget-anchor";
+    model.weights = anchor.string();
+    model.scale = 4;
+    model.tileSize = 200;
+    model.overlap = 12;
+    model.vramBytes = 2048ull * 1024ull * 1024ull;
+    model.minWidth = model.maxWidth = 224;
+    model.minHeight = model.maxHeight = 224;
+
+    IvpAiConfig config{};
+    config.struct_size = sizeof(IvpAiConfig);
+    config.enabled = 1;
+    config.scale = 4;
+    config.overlap = 12;
+
+    config.max_vram_mb = 2048;
+    CHECK(ImageAI::BudgetedTileLimit(config, model) == 0);
+    config.max_vram_mb = 1024;
+    CHECK(ImageAI::BudgetedTileLimit(config, model) == 156);
+    config.max_vram_mb = 512;
+    CHECK(ImageAI::BudgetedTileLimit(config, model) == 106);
+    config.max_vram_mb = 256;
+    CHECK(ImageAI::BudgetedTileLimit(config, model) == 70);
+
+    // The same 256 MB answer has to reach FittedTile as "no smaller tile": a fixed
+    // 224 canvas cannot grow smaller, so it must name the canvas and the budget one
+    // pass needs (2048 MB) rather than hand back a 46 px tile the engine would refuse.
+    FixedInputBackend backend(224);
+    std::string note;
+    CHECK(ImageAI::FittedTile(config, model, backend, 200, note) == 0);
+    CHECK(note.find("fixed at 224x224") != std::string::npos);
+    CHECK(note.find("about 2048 MB") != std::string::npos);
+
+    failed.clear();
+    std::filesystem::remove(anchor, failed);
+    std::printf("budget anchor: 2048 accepted, 1024 -> 156, 512 -> 106, 256 -> 70,"
+                " fixed 224 canvas refuses to shrink\n");
+}
+
+// The one shape where the budget has no shrink to offer: fixed canvas *and* a
+// declared footprint. Mirrors `[budget-fixed-up2x]` in `tools/make_test_model.py`
+// (tile 56 + halo 4 on a frozen 64 canvas), so the `no fit` row the tool prints and
+// the number this test asserts come from the same entry. The footprint is fiction in
+// the same way `budget-up2x`'s is; only its ratio to the budget is load-bearing.
+void TestBudgetedFixedFixture()
+{
+    const fs::path dir = MakeFixture(true);
+    ImageAI::ModelSpec model{};
+    model.id = "budget-fixed-up2x";
+    model.weights = (dir / "weights" / "rr.onnx").string();
+    model.scale = 2;
+    model.tileSize = 56;
+    model.overlap = 4;
+    model.vramBytes = 16ull * 1024ull * 1024ull;
+    model.minWidth = model.maxWidth = 64;
+    model.minHeight = model.maxHeight = 64;
+
+    IvpAiConfig config{};
+    config.struct_size = sizeof(IvpAiConfig);
+    config.enabled = 1;
+    config.scale = 2;
+    config.overlap = 0;  // the frozen input decides the halo: 56 + 2*4 = 64
+
+    // The declared footprint carries its own canvas, so nothing is added there.
+    config.max_vram_mb = 16;
+    CHECK(ImageAI::BudgetedTileLimit(config, model) == 0);
+    // A quarter of it sustains half the side (64 * sqrt(1/4) = 32) - and that is
+    // exactly the case a fixed export has nothing to give back.
+    config.max_vram_mb = 4;
+    CHECK(ImageAI::BudgetedTileLimit(config, model) == 32);
+
+    FixedInputBackend backend(64);
+    std::string note;
+    CHECK(ImageAI::FittedTile(config, model, backend, 56, note) == 0);
+    CHECK(note.find("fixed at 64x64") != std::string::npos);
+    CHECK(note.find("no smaller tile to run") != std::string::npos);
+    CHECK(note.find("about 16 MB") != std::string::npos);
+    std::printf("budget no-fit: 4 MB sustains 32x32, fixed 64 canvas refuses to shrink\n");
+}
+
 // The host side of the budget: `RunTile` refuses a tile and names the largest that
 // fits, and FittedTile is that number applied. The cases below are the ones where
 // there is a number to give and the ones where there is not - a fixed canvas, a
@@ -1406,6 +1513,8 @@ int main()
     TestOrtShrink();
     TestFixedShapeHalo();
     TestBudgetedTile();
+    TestBudgetedCanvasBasis();
+    TestBudgetedFixedFixture();
     TestFittedTile();
     TestAlignedCanvas();
 

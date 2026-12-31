@@ -1,6 +1,5 @@
-# Tag-triggered release: build the two Windows x64 bundles (CPU runtime and
-# DirectML runtime), attach them plus a SHA256 checksum file to a draft GitHub
-# Release.
+# Tag-triggered release: build the Windows x64 bundles (CPU runtime and DirectML
+# runtime), attach them plus a SHA256 checksum file to a draft GitHub Release.
 #
 # Flow this workflow enforces:
 #   1. bump the version in CMakeLists.txt (`project(imageai-plugin VERSION
@@ -11,11 +10,13 @@
 # Step 3 fails fast if the tag and CMakeLists.txt disagree, so a bundle can never
 # claim a version the plugin does not report.
 #
-# Why only Windows: the vendored ONNX Runtime trees are Windows packages
-# (.dll/.lib) and the DirectML bundle additionally carries DirectML.dll, so a
-# Linux or macOS zip built here would ship a plugin that cannot load its engine.
-# Those platforms get a compile-and-test gate in ci.yml instead; they get a
-# bundle the day a runtime for them is vendored.
+# Why only Windows x64 for now: the vendored ONNX Runtime tree is a Windows
+# package (.dll/.lib) and the DirectML bundle additionally carries DirectML.dll,
+# so a Linux or arm64 zip built here would ship a plugin that cannot load its
+# engine. The planned matrix is Windows/Linux x64/arm64 (doc/imageai-plan.md
+# §25); the other three bundles join one platform at a time, as that platform's
+# runtime is fetched at build time instead of vendored (§25.3). macOS is out of
+# scope, so no bundle will ever be built for it here.
 name: Release
 
 on:

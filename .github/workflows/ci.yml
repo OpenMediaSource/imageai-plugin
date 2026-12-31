@@ -3,14 +3,20 @@
 # claims to build.
 #
 # Design notes
-# - The ONNX Runtime this repository vendors is Windows-only: the trees carry
+# - Platform matrix: Windows x64 and Linux x64 today (doc/imageai-plan.md §25).
+#   The Windows arm64 and Linux arm64 jobs arrive together with their vendored
+#   runtimes. macOS is out of scope and has no job at all: an advisory job still
+#   turned the run red whenever the runner was cancelled (`continue-on-error`
+#   does not cover cancellation), and a red run has to mean "something this
+#   repository supports broke".
+# - The ONNX Runtime this repository vendors is Windows-only: the tree carries
 #   .dll/.lib, and backend_ort.cpp resolves `OrtGetApiBase` from a library it
 #   loads at run time (LoadLibrary, or dlopen elsewhere) instead of linking an
-#   import library. The Linux and macOS jobs therefore pass an empty
-#   IMAGEAI_ORT_DIR and build the deliberate "no engine" configuration — the one
-#   the registry, the tiling math and the wire protocol are required to survive.
-#   Building them against the Windows headers would give a green light that says
-#   nothing about a machine that cannot load that DLL.
+#   import library. The Linux job therefore passes an empty IMAGEAI_ORT_DIR and
+#   builds the deliberate "no engine" configuration — the one the registry, the
+#   tiling math and the wire protocol are required to survive. Building it
+#   against the Windows headers would give a green light that says nothing about
+#   a machine that cannot load that DLL.
 # - Only the CPU variant runs ctest. The DirectML bundle still has to compile
 #   against dml_provider_factory.h and package the DML runtime, but hosted
 #   runners have no DirectML device: a session there is expected to fail and fall
@@ -144,44 +150,3 @@ jobs:
       - name: Test
         run: ctest --test-dir build-linux --output-on-failure
 
-  # Advisory only: macOS is not a supported platform right now (2026-12-30). The job
-  # stays because a build there still catches portability slips early, but
-  # `continue-on-error` keeps it from turning the whole run red - a red run has to
-  # mean "something this repository supports broke", or nobody reads it.
-  macos:
-    name: macOS / AppleClang arm64 (no engine, advisory)
-    runs-on: macos-15
-    continue-on-error: true
-    steps:
-      - name: Checkout (with submodules)
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - name: Verify submodules are initialized
-        run: |
-          if git submodule status --recursive | grep -q '^-'; then
-            echo "::error::Uninitialized submodules detected"
-            git submodule status --recursive
-            exit 1
-          fi
-
-      - name: Restore build tree
-        uses: actions/cache@v4
-        with:
-          path: build-macos
-          key: macos-15-clang-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'tools/**', 'tests/**') }}
-          restore-keys: |
-            macos-15-clang-
-
-      - name: Configure
-        run: >
-          cmake -S . -B build-macos
-          -G Ninja -DCMAKE_BUILD_TYPE=Release
-          -DIMAGEAI_ORT_DIR=
-
-      - name: Build
-        run: cmake --build build-macos --parallel
-
-      - name: Test
-        run: ctest --test-dir build-macos --output-on-failure

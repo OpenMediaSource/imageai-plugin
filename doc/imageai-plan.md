@@ -955,6 +955,7 @@ budget   : the 256 MB budget sustains 70x70, and this model's canvas is fixed at
 | `fits` | 按声明 tile 一次就能装进预算，计划没被改 |
 | `64->28` | 「要的 → 实际能给的」内尺寸，宿主按 28 重排（`tiles` 随之变多） |
 | `no fit` | 缩不动（固定画布、或缩到没有内块），该行不跑；下面两行分别给 `budget` 原因和插件原文 |
+| `?` | 计划本身装得下（或缩得动），但这一行因为别的原因没跑成（缺 EP、权重加载失败）；这时 `tile` 列可能是缩过的值，`?` 只是拒绝把非预算原因写成预算结论 |
 
 `no fit` 行仍按表格宽打印（`tiles`/`whole_ms`/`tile_ms`/`worst`/`mean` 打 `-`、`tiling` 打 `not run`），这样列不歪、`failure(s)` 与退出码照旧算失败。这条分支现在有正式夹具：`tools/make_test_model.py` 新增 `[budget-fixed-up2x]`——固定 64 画布 **且** 声明占用 16 MB（`tile 56 / overlap 4`，`56 + 2*4 = 64` 正好是冻结输入），4 MB 预算只撑 32x32，缩不动。`tests/models` 下 `--all-models --vram 4` 实测（2026-12-31）：
 
@@ -1119,6 +1120,22 @@ ORT shrink: 80x60 plan -> tile 28 in 9 tiles, 76800 bytes identical
 ```
 
 `ci.yml` 的三个 ctest 作业都在 `ctest` 前跑 `python tools/make_test_model.py --out tests/models`，所以这条不需要任何真实权重、也不依赖本机夹具目录，push 就会被验证。顺带记一个 `FittedTile` 的口径细节：`config.overlap = 0` 时它返回的是**内尺寸**（插件自己 pad）；宿主若用 `-1` 自己切真实 halo，返回的就是「这个预算下它最多能递进来的整块缓冲」，要再减去 `2 × 自己的 halo` 才是内块——`TestOrtShrink` 走的是前一种。
+
+### 22.8 收口（2026-12-31）
+
+这条线从「插件拒绝并报数」走到「宿主自动降块 → 工具可见 → CI 门禁 → 真权重三方验证」，各环节现状：
+
+| 环节 | 落点 | 证据 |
+|---|---|---|
+| 换算口径（按 padded canvas，不按裸 tile） | `src/ai_ops.cpp` `BudgetedTileLimit` | `TestBudgetedCanvasBasis` 钉住 156/106/70；裸 tile 会得 139/95/62 |
+| 拒绝并报数 | `RunTile` 分配前检查 | 文本含 `budget` 与 `largest tile` |
+| 宿主侧降块契约 | `FittedTile` 三态（0 / >0 / 0+note） | `TestFittedTile` 六个分支 + `TestOrtShrink` 端到端 |
+| 固定画布与 8/64 px 对齐 | `FixedCanvasNote` / `align` 步进 | `TestBudgetedFixedFixture`、`swin2sr` 的 `128->48`、`scunet` 的 64 px「无网格落点」 |
+| 工具可见性 | `ai_compare --vram` 的 `budget` 列（`fits` / `x->y` / `no fit` / `?`） | §22.3 三组实测输出 |
+| CI 门禁 | `imageai_compare_budget_fits` / `_shrink`（`--synth`） | 本机 `ctest` 5/5 |
+| 真权重 | 三个权重 1024/256 MB 两档 | §22.3 那张三行表 |
+
+**没证的**（写下来免得被当成已证）：一是 **GPU / DML 路径**——本机这份 `onnxruntime.dll` 没有 DML EP，`--backend dml` 每行都在加载处失败（并因此逼出 `?` 这一格）；预算算术与 EP 无关，但「DML 适配器上的真实显存上限是否与 `vram_mb` 同量级」没有实测。二是 **≥4K 幅面**：所有预算实测都在 96×96～192×192，块数最多 192，没有量过大图上的调度开销。三是 **预算 → 耗时曲线**：只有一个固定画布的 9.3 s / 16.8 s 两个点，`vram_mb` 的单位是字节不是秒。
 
 ## 23. P1-5② 动态形状真实权重：Swin2SR x2（E 项）
 

@@ -1491,19 +1491,30 @@ int main(int argc, char** argv)
                 Image tiled;
                 int tiles = 0;
                 double tileMs = 0.0;
+                // The one column the budget adds: a number pair means the plan was cut
+                // to fit, "fits" means it did not have to be, and "no fit" means this
+                // model cannot shrink at all. Computed before the run so a failure
+                // after a successful shrink is still reported as a shrink: the DML
+                // build without the EP shrinks to 28 and then fails to load, and
+                // calling that "no fit" would contradict the tile next to it.
+                std::string budgetCell = "-";
+                if (budgeted)
+                    budgetCell = tile != requested
+                        ? std::to_string(requested) + "->" + std::to_string(tile)
+                        : (budgetNote.empty() ? "fits" : "no fit");
                 if (!RunTiled(ops[k], config, local, *backend, input, scale, tile, halo,
                         tiled, tiles, tileMs, error))
                 {
                     // A budgeted table keeps the row shape so the `budget` column stays
-                    // scannable: "no fit" means the plugin refused a plan this model
-                    // cannot shrink, and the two lines under it carry its numbers and
-                    // the reason. Everything else falls back to the one-line form.
+                    // scannable; the two lines under it carry the reason and the
+                    // plugin's own text. A plan that did fit but still failed is not a
+                    // budget answer, so that cell degrades to "?".
                     if (budgeted)
                     {
                         std::printf("%-24s %-9s %5d %6d %5d %10s %5s %8s %8s %6s %8s %s\n",
                             local.id.c_str(), names[k], scale, tile, halo,
-                            budgetNote.empty() ? "?" : "no fit", "-", "-", "-", "-", "-",
-                            "not run");
+                            budgetCell == "fits" ? "?" : budgetCell.c_str(), "-", "-", "-",
+                            "-", "-", "not run");
                         if (!budgetNote.empty())
                             std::printf("  budget   : %s\n", budgetNote.c_str());
                         std::printf("  error    : %s\n", error.c_str());
@@ -1538,16 +1549,6 @@ int main(int argc, char** argv)
                         : (options.maxStep >= 0 && counts.worstStep <= options.maxStep
                                   ? "within --max-step"
                                   : "differs");
-                // The one column the budget adds: a number pair means the plan was cut
-                // to fit and the row still ran; "no fit" means this model cannot be
-                // shrunk at all, so the row fails and the note under it says what
-                // budget it would need. A 2x2 table of those two states is what tells
-                // a reader which weights survive a small card before running anything.
-                std::string budgetCell = "-";
-                if (budgeted)
-                    budgetCell = tile != requested
-                        ? std::to_string(requested) + "->" + std::to_string(tile)
-                        : (budgetNote.empty() ? "fits" : "no fit");
                 if (budgeted)
                     std::printf("%-24s %-9s %5d %6d %5d %10s %5d %8.2f %8.2f %6s %8s %s\n",
                         local.id.c_str(), names[k], scale, tile, halo, budgetCell.c_str(),

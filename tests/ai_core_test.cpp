@@ -1287,6 +1287,47 @@ void TestBudgetedCanvasBasis()
                 " fixed 224 canvas refuses to shrink\n");
 }
 
+// The one shape where the budget has no shrink to offer: fixed canvas *and* a
+// declared footprint. Mirrors `[budget-fixed-up2x]` in `tools/make_test_model.py`
+// (tile 56 + halo 4 on a frozen 64 canvas), so the `no fit` row the tool prints and
+// the number this test asserts come from the same entry. The footprint is fiction in
+// the same way `budget-up2x`'s is; only its ratio to the budget is load-bearing.
+void TestBudgetedFixedFixture()
+{
+    const fs::path dir = MakeFixture(true);
+    ImageAI::ModelSpec model{};
+    model.id = "budget-fixed-up2x";
+    model.weights = (dir / "weights" / "rr.onnx").string();
+    model.scale = 2;
+    model.tileSize = 56;
+    model.overlap = 4;
+    model.vramBytes = 16ull * 1024ull * 1024ull;
+    model.minWidth = model.maxWidth = 64;
+    model.minHeight = model.maxHeight = 64;
+
+    IvpAiConfig config{};
+    config.struct_size = sizeof(IvpAiConfig);
+    config.enabled = 1;
+    config.scale = 2;
+    config.overlap = 0;  // the frozen input decides the halo: 56 + 2*4 = 64
+
+    // The declared footprint carries its own canvas, so nothing is added there.
+    config.max_vram_mb = 16;
+    CHECK(ImageAI::BudgetedTileLimit(config, model) == 0);
+    // A quarter of it sustains half the side (64 * sqrt(1/4) = 32) - and that is
+    // exactly the case a fixed export has nothing to give back.
+    config.max_vram_mb = 4;
+    CHECK(ImageAI::BudgetedTileLimit(config, model) == 32);
+
+    FixedInputBackend backend(64);
+    std::string note;
+    CHECK(ImageAI::FittedTile(config, model, backend, 56, note) == 0);
+    CHECK(note.find("fixed at 64x64") != std::string::npos);
+    CHECK(note.find("no smaller tile to run") != std::string::npos);
+    CHECK(note.find("about 16 MB") != std::string::npos);
+    std::printf("budget no-fit: 4 MB sustains 32x32, fixed 64 canvas refuses to shrink\n");
+}
+
 // The host side of the budget: `RunTile` refuses a tile and names the largest that
 // fits, and FittedTile is that number applied. The cases below are the ones where
 // there is a number to give and the ones where there is not - a fixed canvas, a
@@ -1473,6 +1514,7 @@ int main()
     TestFixedShapeHalo();
     TestBudgetedTile();
     TestBudgetedCanvasBasis();
+    TestBudgetedFixedFixture();
     TestFittedTile();
     TestAlignedCanvas();
 

@@ -212,6 +212,25 @@ overlap = 4
 vram_mb = 64
 weights = nearest-asym-2x.onnx
 license = CC0-1.0
+
+[budget-fixed-up2x]
+name = Nearest upscaler 2x, fixed 64x64 input (budget fixture)
+version = 1.0.0
+ops = superres
+backends = cpu
+scale = 2
+; The `no fit` branch needs a model that is both fixed-shape *and* has a declared
+; footprint: `fixed-up2x` refuses a smaller canvas but says `vram_mb = 0`, so the
+; budget never bites and the row reads `fits`. This entry is that combination, in
+; the same deliberately-fictional spirit as `budget-up2x`: 56 + 2*4 = 64 is the
+; frozen canvas, so 16 MB is its reference and 4 MB sustains 32x32 - half the side,
+; which the export cannot take. Used by `TestBudgetedFixedFixture` and by
+; `ai_compare --all-models --vram 4`, where it prints `no fit` with the reason.
+tile = 56
+overlap = 4
+vram_mb = 16
+weights = nearest-fixed-64-2x.onnx
+license = CC0-1.0
 """
 
 

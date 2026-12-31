@@ -956,22 +956,23 @@ budget   : the 256 MB budget sustains 70x70, and this model's canvas is fixed at
 | `64->28` | 「要的 → 实际能给的」内尺寸，宿主按 28 重排（`tiles` 随之变多） |
 | `no fit` | 缩不动（固定画布、或缩到没有内块），该行不跑；下面两行分别给 `budget` 原因和插件原文 |
 
-`no fit` 行仍按表格宽打印（`tiles`/`whole_ms`/`tile_ms`/`worst`/`mean` 打 `-`、`tiling` 打 `not run`），这样列不歪、`failure(s)` 与退出码照旧算失败。16 MB 下用夹具（`tests/models`）实测：
+`no fit` 行仍按表格宽打印（`tiles`/`whole_ms`/`tile_ms`/`worst`/`mean` 打 `-`、`tiling` 打 `not run`），这样列不歪、`failure(s)` 与退出码照旧算失败。这条分支现在有正式夹具：`tools/make_test_model.py` 新增 `[budget-fixed-up2x]`——固定 64 画布 **且** 声明占用 16 MB（`tile 56 / overlap 4`，`56 + 2*4 = 64` 正好是冻结输入），4 MB 预算只撑 32x32，缩不动。`tests/models` 下 `--all-models --vram 4` 实测（2026-12-31）：
 
 ```text
-vram     : 16 MB budget
+vram     : 4 MB budget
 model                    op        scale   tile  halo     budget tiles whole_ms  tile_ms  worst     mean tiling
-tile-up2x                superres      2     64     4       fits     6     1.66     0.41      0    0.000 exact
-denoise-gauss3           denoise       1    256     8       fits     1     1.00     3.28      0    0.000 exact
-fixed-up2x               superres      2     48     8     no fit     -        -        -      -        - not run
-  budget   : model 'fixed-up2x' needs a halo of 26 to reach its fixed input 64x64, and that leaves tile 12x12 no interior pixels; use a larger tile
-  error    : tile (0,0) failed: tile 64x64 pads to 64x64 and does not fit the 16 MB budget this request allows; the largest tile that fits at this halo is 28x28
-budget-up2x              superres      2     28     4     64->28    30    34.94     0.29      0    0.000 exact
-  budget   : tile 64 shrinks to 28 to fit the 16 MB budget
-summary  : 4 row(s), 1 failure(s)
+tile-up2x                superres      2     64     4       fits     6     1.81     0.42      0    0.000 exact
+denoise-gauss3           denoise       1    256     8       fits     1     1.06     3.16      0    0.000 exact
+fixed-up2x               superres      2     48     8       fits    12     0.00     0.36      -        - n/a (fixed shape)
+budget-up2x              superres      2     10     4     64->10   192     3.81     0.50      0    0.000 exact
+  budget   : tile 64 shrinks to 10 to fit the 4 MB budget
+budget-fixed-up2x        superres      2     56     4     no fit     -        -        -      -        - not run
+  budget   : model 'budget-fixed-up2x' needs a halo of 20 to reach its fixed input 64x64, and that leaves tile 24x24 no interior pixels; use a larger tile
+  error    : tile (0,0) failed: tile 64x64 pads to 64x64 and does not fit the 4 MB budget this request allows; the largest tile that fits at this halo is 32x32
+summary  : 5 row(s), 1 failure(s)
 ```
 
-上面 `fixed-up2x` 那一行是为验证 `no fit` 分支临时给夹具加 `vram_mb = 64` 跑出来的（生成脚本里它仍是 0，恢复正常后该行回到 `fits`），否则现有夹具要么能缩到 1 px、要么没估算，这条分支在正常清单里打不到。
+`[budget-fixed-up2x]` 之前，这条分支只能靠临时给 `fixed-up2x` 加 `vram_mb` 才打得到（它自己保持 `vram_mb = 0`，`TestFixedShapeHalo` 的 halo 断言不受影响）；现在正常清单就能复现，32x32 也与 `TestBudgetedFixedFixture` 的断言一致。
 
 真权重上这条分支本来就命中：`model/realesrgan-x4.onnx`（67051789 B，sha256 与清单一致）在 256 MB 下——2026-12-31 实测：
 
@@ -1008,6 +1009,14 @@ summary  : 1 row(s), 1 failure(s)
 | `2048` | `0` | 声明画布在声明占用下，不加限制 |
 | `1024` / `512` / `256` | `156` / `106` / `70` | 与 §22 那张边界表逐字相同；换回裸 `tile` 基准会得 `139` / `95` / `62`，本断言就是拦住这种回退 |
 | `256` + `FittedTile(tile 200)` | `0`，`note` 含 `fixed at 224x224` 与 `about 2048 MB` | 固定画布缩不动，只能报画布与单次所需预算 |
+
+另有 `TestBudgetedFixedFixture()` 盯「固定画布 + 有声明占用」这一格（镜像 `[budget-fixed-up2x]`：`tile 56` + `halo 4`、`vram_mb 16`、冻结 64 画布）：
+
+| 断言 | 含义 |
+|---|---|
+| `16` MB → `0` | 声明占用的画布就是声明值本身，不加限制 |
+| `4` MB → `32` | `64 × √(1/4)`，且这正是固定导出没得让的那一步 |
+| `FittedTile(56)` → `0`，`note` 含 `fixed at 64x64` / `no smaller tile to run` / `about 16 MB` | 表里 `no fit` 那一行的来源；与 `--all-models --vram 4` 打印的 32x32 同源 |
 
 ### 22.5 验证
 

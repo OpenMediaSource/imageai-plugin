@@ -18,11 +18,13 @@
 # - The ONNX Runtime this repository vendors is Windows-only: the tree carries
 #   .dll/.lib, and backend_ort.cpp resolves `OrtGetApiBase` from a library it
 #   loads at run time (LoadLibrary, or dlopen elsewhere) instead of linking an
-#   import library. The Linux job therefore passes an empty IMAGEAI_ORT_DIR and
-#   builds the deliberate "no engine" configuration — the one the registry, the
-#   tiling math and the wire protocol are required to survive. Building it
-#   against the Windows headers would give a green light that says nothing about
-#   a machine that cannot load that DLL.
+#   import library. The Linux x64 job therefore builds both configurations: one
+#   with an empty IMAGEAI_ORT_DIR - the deliberate "no engine" build that the
+#   registry, the tiling math and the wire protocol are required to survive - and
+#   one against the fetched Linux runtime, which is what the release bundle
+#   contains. Building the no-engine variant against the Windows headers would
+#   give a green light that says nothing about a machine that cannot load that
+#   DLL.
 # - Only the CPU variant runs ctest. The DirectML bundle still has to compile
 #   against dml_provider_factory.h and package the DML runtime, but hosted
 #   runners have no DirectML device: a session there is expected to fail and fall
@@ -113,9 +115,27 @@ jobs:
         if: matrix.run_tests == 'true'
         run: ctest --test-dir build-${{ matrix.variant }} -C Release --output-on-failure
 
+  # Two configurations, because both ship: the deliberate "no engine" build is
+  # the contract every platform must survive (see the header), and the engine
+  # build is what the Linux x64 bundle actually contains. Only the engine build
+  # used to exist behind the arm64 job; x64 is where most users run, so it gets
+  # the same staging assert here rather than being first exercised at release
+  # time.
   linux:
-    name: Linux / GCC x64 (no engine)
+    name: Linux / GCC x64 / ${{ matrix.variant }}
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: no engine
+            slug: no-engine
+            ort_dir: ""
+            fetch_runtime: "false"
+          - variant: engine
+            slug: engine
+            ort_dir: third_party/onnxruntime-linux-x64
+            fetch_runtime: "true"
     steps:
       - name: Checkout (with submodules)
         uses: actions/checkout@v4
@@ -135,26 +155,40 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential cmake
 
+      - name: Fetch the x64 runtime
+        if: matrix.fetch_runtime == 'true'
+        run: >
+          pwsh tools/fetch_onnxruntime.ps1
+          -Platform linux-x64
+          -Destination third_party/onnxruntime-linux-x64
+
       - name: Restore build tree
         uses: actions/cache@v4
         with:
-          path: build-linux
-          key: linux-gcc-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'tools/**', 'tests/**') }}
+          path: build-linux-${{ matrix.slug }}
+          key: linux-gcc-${{ matrix.variant }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'tools/**', 'tests/**') }}
           restore-keys: |
-            linux-gcc-
+            linux-gcc-${{ matrix.variant }}-
 
-      # Empty ORT dir on purpose: see the header comment.
       - name: Configure
         run: >
-          cmake -S . -B build-linux
+          cmake -S . -B build-linux-${{ matrix.slug }}
           -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release
-          -DIMAGEAI_ORT_DIR=
+          -DIMAGEAI_ORT_DIR=${{ matrix.ort_dir }}
 
       - name: Build
-        run: cmake --build build-linux --parallel
+        run: cmake --build build-linux-${{ matrix.slug }} --parallel
+
+      - name: Verify the runtime was staged
+        if: matrix.fetch_runtime == 'true'
+        run: |
+          set -eu
+          found=$(find build-linux-${{ matrix.slug }} -name 'libonnxruntime.so' -print -quit)
+          echo "staged runtime: $found"
+          test -n "$found"
 
       - name: Test
-        run: ctest --test-dir build-linux --output-on-failure
+        run: ctest --test-dir build-linux-${{ matrix.slug }} --output-on-failure
 
   # The only ARM64 gate GitHub can run today. It fetches the arm64 runtime at
   # build time (that tree is not vendored, plan §25.3), so a green job means the

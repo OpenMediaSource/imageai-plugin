@@ -37,19 +37,32 @@ file(WRITE "${_stage}/SHA256SUMS.txt" "${_plugin_hash}  ${_plugin_name}\n")
 # the plugin. ORT_DIR names the distribution the build used; every runtime DLL it
 # carries is copied, because onnxruntime.dll alone cannot open a DirectML session
 # (the provider and its shared library are separate files).
+#
+# On Linux the payload is not one file either: libonnxruntime.so plus the
+# provider shared objects, and some distributions name the library with a version
+# suffix. The glob keeps the ELF bundles honest without hard-coding a SONAME,
+# while the explicit names below stay for the Windows payload.
 set(_runtime_files "")
 if(DEFINED RUNTIME_FILE AND RUNTIME_FILE)
     list(APPEND _runtime_files "${RUNTIME_FILE}")
 endif()
 if(DEFINED ORT_DIR AND ORT_DIR)
     foreach(_name onnxruntime.dll DirectML.dll onnxruntime_providers_shared.dll
-            libonnxruntime.so libonnxruntime.dylib)
+            libonnxruntime.dylib)
         if(EXISTS "${ORT_DIR}/${_name}")
             list(APPEND _runtime_files "${ORT_DIR}/${_name}")
         endif()
     endforeach()
+    file(GLOB _ort_elf_libraries LIST_DIRECTORIES false
+        "${ORT_DIR}/libonnxruntime*.so" "${ORT_DIR}/libonnxruntime*.so.*")
+    list(APPEND _runtime_files ${_ort_elf_libraries})
 endif()
 list(REMOVE_DUPLICATES _runtime_files)
+if(NOT _runtime_files)
+    message(WARNING
+        "no inference runtime was found in ORT_DIR='${ORT_DIR}'; the bundle "
+        "will not be able to load a model")
+endif()
 
 foreach(_file IN LISTS _runtime_files)
     file(COPY "${_file}" DESTINATION "${_stage}")

@@ -201,11 +201,16 @@ if(IMAGEAI_BUILD_TESTS)
         # would have to invert the exit code, which makes any six exit look like a
         # pass. These two entries cover the other two cells - `fits` and the shrunk
         # plan (`64->28`) - where exit 0 is the honest expectation.
+        # 6 rows: the five fixtures plus `restore-sharp3`. The count is part of the
+        # assertion on purpose - a fixture that silently stops being listed (a
+        # broken manifest section, a renamed file) is exactly what this catches -
+        # but it moves by one whenever a fixture is added, so update it deliberately
+        # (fixtures 1..5 -> 6 when restore-sharp3 landed, doc 27).
         add_test(NAME imageai_compare_budget_fits
             COMMAND imageai_compare --synth 96x64 --all-models --vram 1024)
         set_tests_properties(imageai_compare_budget_fits PROPERTIES
             ENVIRONMENT "IMAGEAI_MODELS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/models"
-            PASS_REGULAR_EXPRESSION "5 row\\(s\\), 0 failure\\(s\\)")
+            PASS_REGULAR_EXPRESSION "6 row\\(s\\), 0 failure\\(s\\)")
         add_test(NAME imageai_compare_budget_shrink
             COMMAND imageai_compare --synth 96x64 --all-models --vram 16)
         set_tests_properties(imageai_compare_budget_shrink PROPERTIES

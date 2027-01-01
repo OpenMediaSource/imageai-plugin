@@ -57,16 +57,26 @@ jobs:
       # failure of anything, and it must not overwrite assets somebody may already be
       # pointing at, so the release is checked once and every later job is guarded on
       # it.
+      #
+      # "Has a release" is not the right test, though: `gh release create` publishes the
+      # release before it uploads anything, so a run that dies halfway leaves a real
+      # release with a partial set of assets. The guard therefore asks for the complete
+      # set (15 binaries + SHA256SUMS.txt = 16) and a short release is completed by the
+      # next run instead of being treated as done forever.
       - name: Check the release
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_ASSETS: "16"
         run: |
-          if gh release view "${RUNTIME_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+          count=$(gh release view "${RUNTIME_TAG}" --repo "${GITHUB_REPOSITORY}" \
+            --json assets --jq '.assets | length' 2>/dev/null || echo 0)
+          if [ "${count}" -ge "${EXPECTED_ASSETS}" ]; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "${RUNTIME_TAG} already has a release; nothing to publish"
+            echo "${RUNTIME_TAG} already has ${count} assets; nothing to publish"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "${RUNTIME_TAG} has ${count} of ${EXPECTED_ASSETS} assets; completing it"
           fi
 
   fetch:
@@ -188,10 +198,14 @@ jobs:
     permissions:
       contents: write
     steps:
+      # `name:` and not `pattern:`+: this must pull the staged `runtime-assets` and
+      # nothing else. Asking for every artifact of the run merges the five per-section
+      # ones in too, headers directory included, and `gh release ... dist/*` then fails
+      # on `dist/include: is a directory`.
       - uses: actions/download-artifact@v4
         with:
+          name: runtime-assets
           path: dist
-          merge-multiple: true
 
       - name: Verify the assets
         run: |
@@ -222,7 +236,7 @@ jobs:
           done
           cat dist/SHA256SUMS.txt
 
-      - name: Create release
+      - name: Create or complete the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -230,18 +244,30 @@ jobs:
           # The failure is captured and echoed as an ::error:: annotation on purpose:
           # this repository is driven from a client that can read issues and check-run
           # annotations but not raw job logs, so a bare non-zero exit is undiagnosable.
-          if ! output=$(gh release create "${RUNTIME_TAG}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "imageai-plugin runtime ${RUNTIME_TAG}" \
-            --notes "ONNX Runtime 运行库（不属于插件代码，故不在仓库里；仓库只留头文件与许可正文）。全部字节来自 NuGet \`microsoft.ml.onnxruntime\` / \`microsoft.ml.onnxruntime.directml\` 1.20.1 与 \`microsoft.ai.directml\` 1.15.2，覆盖 win-x64（cpu/dml）、win-arm64、linux-x64、linux-arm64，\`third_party/runtime.conf\` 按 sha256 + 体积逐个钉住。官方拉取方式：\`pwsh tools/fetch_onnxruntime.ps1\`。" \
-            --generate-notes \
-            dist/* 2>&1); then
+          cat > notes.md <<'EOF'
+          ONNX Runtime 运行库（不属于插件代码，故不在仓库里；仓库只留头文件与许可正文）。全部字节来自 NuGet `microsoft.ml.onnxruntime` / `microsoft.ml.onnxruntime.directml` 1.20.1 与 `microsoft.ai.directml` 1.15.2，覆盖 win-x64（cpu/dml）、win-arm64、linux-x64、linux-arm64，`third_party/runtime.conf` 按 sha256 + 体积逐个钉住。官方拉取方式：`pwsh tools/fetch_onnxruntime.ps1`。
+          EOF
+          # No spaces in the title on purpose: the commands below go through `$1`
+          # word splitting, so a quoted title would arrive as three words.
+          title="imageai-plugin-runtime-${RUNTIME_TAG}"
+          run() {
+            if ! output=$($1 2>&1); then
+              printf '%s\n' "${output}"
+              flat=$(printf '%s' "${output}" | tr '\n' ' ' | cut -c1-900)
+              echo "::error title=gh release failed::${flat}"
+              exit 1
+            fi
             printf '%s\n' "${output}"
-            flat=$(printf '%s' "${output}" | tr '\n' ' ' | cut -c1-900)
-            echo "::error title=gh release create failed::${flat}"
-            exit 1
+          }
+          # A release is published before its assets are uploaded, so a half-finished
+          # run leaves one behind. Complete it rather than failing on "already exists";
+          # the bytes were pin-checked upstream, which is what makes --clobber safe.
+          if gh release view "${RUNTIME_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            run "gh release upload ${RUNTIME_TAG} dist/* --clobber --repo ${GITHUB_REPOSITORY}"
+            run "gh release edit ${RUNTIME_TAG} --repo ${GITHUB_REPOSITORY} --title ${title} --notes-file notes.md"
+          else
+            run "gh release create ${RUNTIME_TAG} --repo ${GITHUB_REPOSITORY} --title ${title} --notes-file notes.md dist/*"
           fi
-          printf '%s\n' "${output}"
 
   # Same reasoning as the other two workflows: this repository is driven through an
   # API that can read issues but not workflow runs, so a failure has to be visible as

@@ -16,7 +16,7 @@
 //   ai_compare --in photo.ppm [--out DIR] [--op denoise|superres|restore]
 //              [--model ID] [--tile N] [--halo N] [--vram MB] [--noise SIGMA]
 //              [--seed N] [--backend cpu|dml|auto] [--gt truth.ppm]
-//              [--max-step N]
+//              [--max-step N] [--no-whole]
 //   ai_compare --in photo.ppm --scan-halo [--tile N] [--model ID] [--max-step N]
 //   ai_compare --in photo.ppm --all-models [--backend ...]
 //   ai_compare --synth 96x64 --all-models [--vram MB]
@@ -56,6 +56,13 @@
 // "the model saw mirrored edges". Without it a single-tile run reports padding as
 // if it were a seam (SCUNet: worst 19 step at 128x128 with one tile, 0.5 at 512
 // with sixteen).
+//
+// --no-whole drops the reference pass and keeps only the tiled one. The two
+// numbers it costs are the seam comparison and the "tiled vs whole" timing ratio;
+// the two it buys are the runs where the whole image cannot be handed to the
+// model at all: an attention model at 4K and a 4x export whose output buffer
+// alone would be gigabytes. Nothing is judged in that mode, so it exits 0 and
+// says `n/a (--no-whole)` instead of claiming a pass.
 //
 // --all-models is the same check for every installed model and every op it
 // declares, as one table: the per-model seam guarantee, in one command. Add
@@ -1013,6 +1020,10 @@ struct Options
     bool allModels = false;
     bool fp16 = false;
     bool selfTest = false;
+    // The reference pass is the yardstick, not the product: skip it when the whole
+    // image does not fit anywhere (4K through an attention model, 4x through a
+    // fixed 224 canvas) and run the tiled pass alone.
+    bool noWhole = false;
     // `--synth WxH` stands in for `--in` when there is no photograph to read: the
     // ctest entries for the all-models table need a reproducible input, and a
     // committed PPM would be a second fixture to keep in step with the first.
@@ -1078,6 +1089,8 @@ bool ParseArgs(int argc, char** argv, Options& options)
             options.scanHalo = true;
         else if (std::strcmp(argv[i], "--all-models") == 0)
             options.allModels = true;
+        else if (std::strcmp(argv[i], "--no-whole") == 0)
+            options.noWhole = true;
         else if (std::strcmp(argv[i], "--self-test") == 0)
             options.selfTest = true;
         else if (std::strcmp(argv[i], "--synth") == 0 && hasNext)
@@ -1127,6 +1140,16 @@ bool ParseArgs(int argc, char** argv, Options& options)
     if (options.inset < 0)
     {
         std::fprintf(stderr, "ai_compare: --inset must be 0 or more\n");
+        return false;
+    }
+    // The scan's answer *is* "at which halo does the tiled pass equal the whole
+    // one", so asking for it without a reference is a contradiction, not a
+    // preference: reject it here rather than walk the halos and find nothing.
+    if (options.noWhole && options.scanHalo)
+    {
+        std::fprintf(stderr,
+            "ai_compare: --no-whole cannot be combined with --scan-halo, which needs "
+            "the whole pass to compare against\n");
         return false;
     }
     return true;
@@ -1486,8 +1509,9 @@ int main(int argc, char** argv)
                 wholeConfig.max_vram_mb = 0;
                 Image whole;
                 double wholeMs = 0.0;
-                const bool haveWhole = RunWhole(ops[k], wholeConfig, local, *backend, input,
-                    scale, whole, wholeMs, error);
+                const bool haveWhole = !options.noWhole &&
+                    RunWhole(ops[k], wholeConfig, local, *backend, input, scale, whole,
+                        wholeMs, error);
                 Image tiled;
                 int tiles = 0;
                 double tileMs = 0.0;
@@ -1544,7 +1568,9 @@ int main(int argc, char** argv)
                     mean = text;
                 }
                 std::string tiling = "n/a (fixed shape)";
-                if (haveWhole)
+                if (options.noWhole)
+                    tiling = "n/a (--no-whole)";
+                else if (haveWhole)
                     tiling = counts.bytes == 0 ? "exact"
                         : (options.maxStep >= 0 && counts.worstStep <= options.maxStep
                                   ? "within --max-step"
@@ -1772,9 +1798,13 @@ int main(int argc, char** argv)
     // failure of the run, and the quality numbers below still stand.
     Image whole;
     double wholeMs = 0.0;
-    const bool haveWhole =
+    const bool haveWhole = !options.noWhole &&
         RunWhole(opcode, config, *model, *backend, input, scale, whole, wholeMs, error);
-    if (!haveWhole)
+    if (options.noWhole)
+    {
+        std::printf("whole    : skipped (--no-whole); the tiled pass is the result\n");
+    }
+    else if (!haveWhole)
     {
         std::printf("whole    : not possible (%s)\n", error.c_str());
         std::printf("           fixed-size input; the tiled pass is the result\n");
@@ -1823,7 +1853,7 @@ int main(int argc, char** argv)
             counts.worstStep <= options.maxStep ? "within tolerance" : "above tolerance",
             counts.worstStep, options.maxStep);
 
-    if (options.sigma > 0.0 && scale == 1)
+    if (haveWhole && options.sigma > 0.0 && scale == 1)
         std::printf("psnr     : noisy %.2f dB -> result %.2f dB (vs clean)\n",
             Psnr(clean, input), Psnr(clean, whole));
 
@@ -1925,6 +1955,8 @@ int main(int argc, char** argv)
         (dir / (prefix + "-input.ppm")).string().c_str(),
         (dir / (prefix + "-result.ppm")).string().c_str(),
         (dir / (prefix + "-compare.ppm")).string().c_str());
+    // A `--no-whole` run compared nothing, so there is no verdict to fail on: it
+    // exits 0 and the `tiling` line above already says why.
     return !haveWhole || counts.bytes == 0 ||
         (options.maxStep >= 0 && counts.worstStep <= options.maxStep) ? 0 : 6;
 }

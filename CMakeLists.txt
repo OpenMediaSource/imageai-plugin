@@ -350,7 +350,13 @@ endif()
 # and nothing here depends on the app repository.
 if(WIN32)
     set(IMAGEAI_PACKAGE_PLATFORM "windows")
-    if(CMAKE_GENERATOR_PLATFORM MATCHES "ARM64")
+    # `-A arm64` arrives as lowercase "arm64" and MATCHES is case sensitive, so the
+    # bundle from the windows-11-arm runner was named `...-win-x64-<ver>.zip` - the
+    # same name the x64 job writes. The v0.2.4 run therefore lost one of the two in
+    # the merged artifact download and the publish step reported the arm64 zip as
+    # missing, which is the only reason the mislabelling was visible at all.
+    string(TOLOWER "${CMAKE_GENERATOR_PLATFORM}" IMAGEAI_GENERATOR_PLATFORM_LOWER)
+    if(IMAGEAI_GENERATOR_PLATFORM_LOWER MATCHES "^arm64")
         set(IMAGEAI_PACKAGE_ARCH "win-arm64")
     else()
         set(IMAGEAI_PACKAGE_ARCH "win-x64")

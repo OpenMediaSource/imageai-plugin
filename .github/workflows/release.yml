@@ -419,6 +419,11 @@ jobs:
           } finally {
             $archive.Dispose()
           }
+          $expected = "imageai-plugin-win-arm64-$($env:RELEASE_TAG.TrimStart('v')).zip"
+          if ($zip.Name -ne $expected) {
+            Write-Host "::error::the bundle is named $($zip.Name) but this job publishes $expected - a name that collides with another architecture's bundle disappears in the merged download"
+            exit 1
+          }
           $entries | ForEach-Object { $_ }
           foreach ($member in @('imageai_plugin.dll', 'onnxruntime.dll')) {
             if (-not ($entries -match [regex]::Escape($member))) {

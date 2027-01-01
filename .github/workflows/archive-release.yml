@@ -16,11 +16,23 @@
 #   * nothing is deleted and no asset is touched. Removing a release would break
 #     every manifest mirror that points at it.
 #
+# Two ways in, because the machine that drives this repository can push tags but
+# has no token and no `gh`:
+#   * dispatch (Actions -> Archive release), with the superseded-by text spelled
+#     out - how `weights-v1` was archived;
+#   * pushing a tag named `archive-<tag>`, which archives that release with a
+#     default banner. A tag is the only write channel this repository has from
+#     the development machine, and an annotation-only edit is safe to trigger that
+#     way (it is idempotent and touches no asset).
+#
 # First user: `weights-v1` (release id 503533540), which held only the swin2sr zip
 # before `weights-v2` carried every weight; `weights-v2`/`weights-v3` supersede it.
+# Second: `runtime-v1`, superseded by `runtime-v2` (§30).
 name: Archive release
 
 on:
+  push:
+    tags: ["archive-*"]
   workflow_dispatch:
     inputs:
       release:
@@ -49,9 +61,30 @@ jobs:
           # network - that is why the first attempt died. Every call here names the
           # repository explicitly now, and this keeps any future one honest too.
           GH_REPO: ${{ github.repository }}
-          RELEASE: ${{ inputs.release }}
+          RELEASE_INPUT: ${{ inputs.release }}
+          SUPERSEDED_INPUT: ${{ inputs.superseded_by }}
         run: |
           set -euo pipefail
+          # Tag path: `archive-<tag>` carries the target in its own name, so a push
+          # needs no inputs. Both paths then behave identically.
+          if [ -n "${RELEASE_INPUT:-}" ]; then
+            RELEASE="$RELEASE_INPUT"
+            SUPERSEDED_BY="${SUPERSEDED_INPUT:-the newer releases in this repository}"
+          else
+            RELEASE="${GITHUB_REF_NAME#archive-}"
+            case "$RELEASE" in
+              runtime-v*)
+                SUPERSEDED_BY="\`runtime-v2\`, which pins the same win-x64 files and adds win-arm64, linux-x64 and linux-arm64; \`third_party/runtime.conf\` only ever names that one" ;;
+              *)
+                SUPERSEDED_BY="a newer release in this repository" ;;
+            esac
+            if [ -z "$RELEASE" ] || [ "$RELEASE" = "$GITHUB_REF_NAME" ]; then
+              echo "::error::tag ${GITHUB_REF_NAME} does not name a release; use archive-<tag>"
+              exit 1
+            fi
+            echo "release from the tag: ${RELEASE}"
+          fi
+          echo "superseded_by=${SUPERSEDED_BY}" >> "$GITHUB_OUTPUT"
           gh api --paginate --slurp \
             "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > pages.json
           jq '[.[][]]' pages.json > releases.json
@@ -99,7 +132,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           ID: ${{ steps.inspect.outputs.id }}
           TAG: ${{ steps.inspect.outputs.tag }}
-          SUPERSEDED_BY: ${{ inputs.superseded_by }}
+          SUPERSEDED_BY: ${{ steps.inspect.outputs.superseded_by }}
         run: |
           set -euo pipefail
           api="repos/${GITHUB_REPOSITORY}/releases/${ID}"

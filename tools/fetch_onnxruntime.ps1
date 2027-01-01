@@ -19,11 +19,11 @@
 # they are then checked against `third_party/runtime.conf` when that tree has a
 # section there - the source decides reachability, the hash decides acceptance.
 #
-# Only the win-x64 trees are pinned (they are what a clone needs to build the
-# shipped Windows plugin). Every other platform is fetched at build time into a
-# platform-named folder that .gitignore keeps untracked, so fetching linux-arm64
-# can never overwrite the Windows tree - that would silently break every local
-# build.
+# Every platform the plugin builds has a section in `third_party/runtime.conf`
+# (`<provider>-<platform>`), so the same pinned-hash check covers win-x64,
+# win-arm64, linux-x64 and linux-arm64. Sections are keyed per platform on purpose:
+# fetching linux-arm64 can never overwrite the Windows tree, and a tree whose
+# section is missing is reported as "no pin" instead of silently passing.
 #
 # -Provider dml pulls microsoft.ml.onnxruntime.directml instead: a different
 # runtime file, the same headers. The plugin picks up DirectML from whatever
@@ -120,10 +120,15 @@ function Read-RuntimePins([string]$Path)
 }
 
 $pins = Read-RuntimePins (Join-Path $root "third_party\runtime.conf")
-$pinKey = if ($Provider -eq "dml") { "dml" } else { "cpu" }
-# Only win-x64 is pinned; the other platforms exist at build time and nothing
-# publishes them, so they always come from NuGet.
-$pin = if ($Platform -eq "win-x64" -and $pins.ContainsKey($pinKey)) { $pins[$pinKey] } else { $null }
+# Sections are `<provider>-<platform>`: every platform the plugin builds is pinned,
+# so a tree without a section means "this provider does not exist there" (DirectML
+# is win-x64 only) rather than "no pins for this one".
+$pinKey = "$Provider-$Platform"
+$pin = if ($pins.ContainsKey($pinKey)) { $pins[$pinKey] } else { $null }
+if (-not $pin)
+{
+    Write-Host "no pin for $pinKey in third_party/runtime.conf - fetching without verification"
+}
 if ($pin -and $pin.version -ne $Version)
 {
     # Asking for a different version than the pin means "give me that other tree",

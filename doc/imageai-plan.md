@@ -2055,31 +2055,49 @@ git 永不丢弃 blob，所以这 44.9 MB 从此挂在每个 clone 上；`.git` 
 
 ### 30.2 什么留在仓库、什么走资产
 
-| 留在仓库（文本） | 走 `runtime-v1` 资产（二进制） |
+| 留在仓库（文本） | 走 `runtime-v1` / `runtime-v2` 资产（二进制） |
 | --- | --- |
-| `include/*.h`（各 9 个）、`LICENSE`、`VERSION` | `onnxruntime.dll`、`onnxruntime.lib` |
-| `LICENSE-directml.txt`、`ThirdPartyNotices-directml.txt` | `onnxruntime_providers_shared.dll/.lib` |
+| `include/*.h`（各 9 个）、`LICENSE`、`VERSION` | `onnxruntime.dll`、`onnxruntime.lib`（win-x64 / win-arm64） |
+| `LICENSE-directml.txt`、`ThirdPartyNotices-directml.txt` | `onnxruntime_providers_shared.dll/.lib`、`libonnxruntime*.so` |
 | | `onnxruntime-dml/onnxruntime.dll`、`.lib`、`DirectML.dll` |
 
 判断口径有三条：configure 要读的（头文件）留下；分发要有许可正文（两份 LICENSE + 通知）留下；
 `VERSION` 留着是因为它把「这棵树的来源」写在文件里，比 git log 更容易核对。真正的二进制一律走资产。
 
-资产名带平台与版本，因为一个 release 里同时有两套：
+**哪些平台。** 插件只发四个平台（§25），所以运行时也必须覆盖四个，否则「进了资产」只是对 win-x64
+成立：
+
+| section | 包 | 二进制数 |
+| --- | --- | --- |
+| `cpu-win-x64` | `microsoft.ml.onnxruntime` | 4（`onnxruntime.dll/.lib` + `providers_shared.dll/.lib`） |
+| `cpu-win-arm64` | 同上 | 4（同上，arm64 变体） |
+| `cpu-linux-x64` | 同上 | 2（`libonnxruntime.so` + `libonnxruntime_providers_shared.so`；没有 `.lib`，ELF 不走导入库） |
+| `cpu-linux-arm64` | 同上 | 2 |
+| `dml-win-x64` | `microsoft.ml.onnxruntime.directml` + `microsoft.ai.directml` | 3（多一个 `DirectML.dll`；DirectML 只有 Windows x64） |
+
+合计 15 个二进制。资产名带 provider、平台与版本，因为一个 release 里同时有五套：
 
 ```text
 onnxruntime-cpu-win-x64-1.20.1.dll              onnxruntime-cpu-win-x64-1.20.1.lib
 onnxruntime_providers_shared-cpu-win-x64-1.20.1.dll / .lib
+onnxruntime-cpu-win-arm64-1.20.1.dll            onnxruntime-cpu-win-arm64-1.20.1.lib
+onnxruntime_providers_shared-cpu-win-arm64-1.20.1.dll / .lib
+onnxruntime-cpu-linux-x64-1.20.1.so             onnxruntime_providers_shared-cpu-linux-x64-1.20.1.so
+onnxruntime-cpu-linux-arm64-1.20.1.so           onnxruntime_providers_shared-cpu-linux-arm64-1.20.1.so
 onnxruntime-dml-win-x64-1.20.1.dll              onnxruntime-dml-win-x64-1.20.1.lib
 DirectML-dml-win-x64-1.15.2.dll
 ```
+
+`runtime-v1` 是只有 win-x64 七件的那一版，留着不动；`runtime-v2` 才是全集。按「一个 tag 对应一次
+集合变更」的口径，这属于新 tag 而不是往老 release 里塞资产——老 tag 的资产可能已经有人按清单指过去了。
 
 ### 30.3 `third_party/runtime.conf`：一个 pin 三处共用
 
 脚本、CI 的取运行时步骤、发布作业都读这一份，避免「脚本里的哈希」和「工作流里的哈希」各写一遍。
 
 ```ini
-[cpu]
-release   = runtime-v1
+[cpu-win-x64]
+release   = runtime-v2
 version   = 1.20.1
 nuget     = microsoft.ml.onnxruntime
 dir       = third_party/onnxruntime
@@ -2087,8 +2105,13 @@ file      = onnxruntime.dll  asset=...  sha256=4cb41e89…  size=11569696
 ...
 ```
 
+节名就是 `<provider>-<platform>`，脚本按这个键查 pin，所以「哪个平台有 pin」这件事在文件里一眼可见：
+缺一节 = 这个 provider 在该平台不存在（DirectML 只有 `dml-win-x64`），**不是**「没 pin 也放行」——
+脚本现在会打印 `no pin for <key>` 而不是静悄悄跳过。
+
 体积与 sha256 都是双份判定：体积先判（读文件长度，几乎零成本，能抓截断与占位文件），sha256 定真伪。
-pin 值不是抄来的，是**先量入库的那一版**再写进来——所以它们同时是「当初 vendor 的是哪个字节」的记录。
+pin 值不是抄来的，是**从 NuGet 1.20.1 实际量出来**再写进来——所以它们同时是「这个平台该是哪个字节」
+的记录。
 
 ### 30.4 脚本的四种情况
 
@@ -2112,8 +2135,10 @@ onnx runtime 1.20.1 (win-x64, cpu, from nuget) -> ...
 拿到 cpu 的四个文件与入库版本**逐字节相同**——这顺带证明了当初 vendor 的来源就是 NuGet 1.20.1，
 不是某个改过的包。
 
-局限：只有 `win-x64` 进 pin（release 只发这一套）。`-Platform linux-x64` / `win-arm64` 仍是
-NuGet 直取、不校验，和 §25.3 的行为一致。
+扩到五个 section 后，同一个脚本逐个量过：`cpu|win-x64`、`cpu|win-arm64`、`cpu|linux-x64`、
+`cpu|linux-arm64`、`dml|win-x64` 全部 `hashes match third_party/runtime.conf (runtime-v2)`。
+其中三个是从 NuGet 现取的（资产还没发布），两个是已有的本地树——也就是说「pin 描述的就是 NuGet
+发的字节」这件事在全部平台上成立，而不只是当初入库那一份。
 
 **发布后又量到一个反向事实**：这台机器连不上 release 资产的宿主机。发布完成后 `-Source release`
 在这里失败：
@@ -2123,16 +2148,22 @@ curl: (7) Failed to connect to release-assets.githubusercontent.com port 443 aft
 ```
 
 也就是说 `api.github.com` 与 `git@ssh.github.com` 通、`release-assets.githubusercontent.com` 不通；
-`Invoke-WebRequest` 报的是同一件事的另一种说法（`远程主机强迫关闭了一个现有的连接`）。这条路径因此
-在本机**无法**被证到字节级，`auto`（先试资产、不通就回落 NuGet 并过同一条 pin）才是这类网络的唯一
-可用模式。这也解释了为什么回落分支不是「顺手的兜底」而是必需。
+`Invoke-WebRequest` 报的是同一件事的另一种说法（`远程主机强迫关闭了一个现有的连接` / `The SSL
+connection could not be established`）。这条路径因此在本机**无法**被证到字节级，`auto`（先试资产、
+不通就回落 NuGet 并过同一条 pin）才是这类网络的唯一可用模式。这也解释了为什么回落分支不是
+「顺手的兜底」而是必需。
 
 ### 30.5 `runtime.yml`
 
-与 `weights.yml` 同型：`runtime-v*` tag 触发（外加 `workflow_dispatch` 填 tag）→ `gh release view`
-守卫（已有 release 就什么都不做）→ `-Provider cpu` / `-Provider dml` 两次 `-Source nuget` 取字节 →
-按 `runtime.conf` 里 `asset=` 的名字 staging（并断言恰好 7 个，少一个就失败）→ `SHA256SUMS.txt` →
-发布（**published 而非 draft**，draft 的资产对无 token 的人返回 404，而清单指的就是它）→ 失败开 issue。
+与 `weights.yml` 同型：`runtime-v*` tag 触发（外加 `workflow_dispatch` 填 tag）→ `gate` 作业用
+`gh release view` 守卫（已有 release 就什么都不做）→ `fetch` 作业按 matrix 取五个 section（每行
+`-Provider` / `-Platform` / `-Destination staging/<section>`，全部 `-Source nuget`）→ `stage` 作业按
+`runtime.conf` 里 `asset=` 的名字落到 `dist/`（断言恰好 **15** 个，少一个就失败）→ `SHA256SUMS.txt` →
+`publish` 作业发布（**published 而非 draft**，draft 的资产对无 token 的人返回 404，而清单指的就是它）
+→ 失败开 issue。
+
+matrix 里五行是显式写死的，而不是从 `runtime.conf` 动态生成：多加一个平台时希望有人看一眼这是新平台
+还是笔误，而不是让 fail-fast 之外的某一行悄悄多出来；`stage` 那一步的 `$count -ne 15` 是第二道闸。
 
 这里故意用 `-Source nuget` 而不是 `auto`：这个作业存在的意义就是证明「pin 能从公开源重建」。
 
@@ -2145,6 +2176,9 @@ cpu 分支不经过那段循环，所以推送前那次「只跑 cpu」的试跑
 重跑时 `runtime-v1` 被重指到修复提交（tag 已推、release 未建，守卫当时是空转的），随后
 `Pack` + `Publish` 一起成功，release 上 7 个二进制 + `SHA256SUMS.txt` 共 8 个资产，体积与 pin 逐个
 一致（11 569 696 / 2 124 / 22 048 / 2 314 / 14 682 160 / 3 198 / 18 527 264）。
+
+`runtime-v2` 把覆盖扩到四平台五 section：`fetch` 的 matrix 五行并行，`stage` 收齐 15 个后一次发布。
+审计口径不变——每个文件在离开 runner 之前都已经和 `runtime.conf` 的 sha256 对过一次。
 
 ### 30.6 顺手修掉的一个真 bug
 
@@ -2196,7 +2230,9 @@ release 还没建，所以守卫当时是空转的；这也正是「先查 relea
 
 - `-Source release` 这条路在本机证不到（§30.4：`release-assets.githubusercontent.com` 不可达）。
   资产内容由发布作业自己的 pin 校验 + 发布后逐个核对体积来保证，**没有**在本机重新下载比对过一次。
-- `linux-x64` / `win-arm64` 的 ORT 仍由 CI 直取 NuGet，没进 pin；要进就得给 release 加跨平台资产。
+- 三个非 win-x64 平台的工作区里没有真实构建产物：pin 是在本机从 NuGet 量出来后写进 `runtime.conf`
+  的，`linux-x64` / `linux-arm64` / `win-arm64` 的**编译**只能在 CI 上验（CI 本来就在取这几棵树，
+  现在顺带过 pin 校验）。
 - 仓库若另有镜像（Gitee），需要同样的 force push，否则镜像仍带着这 44.9 MB。
 - 二进制**不在** `runtime.yml` 里做代码签名或校验签名，只有 sha256。
 - GitHub 侧的对象回收是惰性的：改写并强推后 API 的 `size` 仍报 ~17 MB（本地 `.git` 已是 0.8 MB），

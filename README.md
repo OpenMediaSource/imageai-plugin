@@ -26,10 +26,12 @@ model that crashes the sandbox cannot take the viewer down with it.
 
 ONNX Runtime is not in the repository: `third_party/onnxruntime` (cpu) and
 `third_party/onnxruntime-dml` (DirectML) carry only the headers and the licence
-texts, and the 7 binaries (~44 MB of DLLs and import libraries) are assets of the
-`runtime-v1` release, pinned by sha256 and size in `third_party/runtime.conf`.
-`tools/fetch_onnxruntime.ps1` downloads them - pinned release first, NuGet second,
-and the pin decides whether the bytes are accepted. A build pointed at a tree
+texts, and the binaries (~44 MB of DLLs and import libraries on win-x64 alone) are
+assets of the `runtime-v2` release - all four plugin platforms: win-x64 (cpu and
+dml), win-arm64, linux-x64 and linux-arm64. `third_party/runtime.conf` pins every
+one of them by sha256 and size, and `tools/fetch_onnxruntime.ps1` downloads them -
+pinned release first, NuGet second, and the pin decides whether the bytes are
+accepted. A build pointed at a tree
 without its runtime (a fresh clone, a stale `-DIMAGEAI_ORT_DIR`, or a tree deleted
 before configuring) links `backend_null.cpp` when the headers are absent too; with
 headers but no DLL it links the real backend and stays deliberately inert at run
@@ -52,7 +54,7 @@ src/
   perf_registry.h/.cpp      IVP_OP_QUERY_PERF aggregates
   plugin_paths.h/.cpp       where models.conf and the runtime library live
 tests/ai_core_test.cpp      headless tests: manifest, tiling, perf, sha256, real inference
-tools/fetch_onnxruntime.ps1 fetch the pinned runtime binaries (release-v1, NuGet fallback) into third_party/onnxruntime{,-dml}
+tools/fetch_onnxruntime.ps1 fetch the pinned runtime binaries (runtime-v2, NuGet fallback) for any of the four platforms
 tools/fetch_models.ps1      download/copy the weights in models.conf and verify their sha256
 tools/make_test_model.py    generate the tiny ONNX fixtures used by the tests
 tools/ai_compare.cpp        real-photo diagnostics: PSNR/SSIM/MS-SSIM/GMSD, tiled-vs-whole, halo scan, all models, metric self-test
@@ -70,10 +72,11 @@ doc/imageai-plan.md         P0/P1/P2 plan, the SDK contract rationale and P0 sta
 ```bash
 git submodule update --init --recursive
 
-# ONNX Runtime binaries: assets of the runtime-v1 release, verified against
-# third_party/runtime.conf (headers and licences are already in the checkout)
+# ONNX Runtime binaries: assets of the runtime-v2 release (all four platforms), verified
+# against third_party/runtime.conf (headers and licences are already in the checkout)
 pwsh tools/fetch_onnxruntime.ps1            # win-x64 cpu, 1.20.1
 pwsh tools/fetch_onnxruntime.ps1 -Platform linux-x64
+pwsh tools/fetch_onnxruntime.ps1 -Platform win-arm64
 pwsh tools/fetch_onnxruntime.ps1 -Provider dml   # third_party/onnxruntime-dml + DirectML.dll
 
 cmake -S . -B build-win-x64 -G "Visual Studio 17 2022" -A x64

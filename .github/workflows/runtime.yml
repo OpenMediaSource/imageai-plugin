@@ -8,15 +8,20 @@
 # all agree on one list: the pin decides whether the bytes are the runtime, and the
 # release tag only decides whether they were reachable.
 #
+# Every platform the plugin builds is published, not just win-x64: win-x64 (cpu and
+# dml), win-arm64, linux-x64 and linux-arm64 (cpu). A release that covered one
+# quadrant would leave the other three pulling unverified bytes from NuGet.
+#
 # Headers, LICENSE and VERSION stay in the repository - they are text, `configure`
 # needs them, and they have no business being sequenced as assets.
 #
 # Flow this workflow enforces:
-#   1. runtime.conf lists, per provider, the release and the exact hash of each file,
+#   1. runtime.conf lists, per `<provider>-<platform>` section, the release and the
+#      exact hash of each file,
 #   2. tag that state `runtime-v<N>` and push the tag,
 #   3. the bytes come from NuGet (the only source that publishes them under a stable
-#      name), are checked against the pin *before* they are uploaded, and are published
-#      with the asset names the pin already uses.
+#      name), are checked against the pin *before* they are uploaded, and are
+#      published with the asset names the pin already uses.
 #
 # The release is published, not a draft: a draft's assets answer 404 without a token,
 # and runtime.conf in the repository points at this release.
@@ -30,7 +35,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing runtime tag to publish (for example runtime-v1)
+        description: Existing runtime tag to publish (for example runtime-v2)
         required: true
         type: string
 
@@ -42,16 +47,17 @@ env:
   RUNTIME_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  pack:
-    name: Pack the runtime binaries
+  gate:
+    name: Check whether this tag already has a release
     runs-on: ubuntu-22.04
     outputs:
       exists: ${{ steps.check.outputs.exists }}
     steps:
       # A tag can move without the binaries changing. Republishing then is not a
-      # failure of anything, so the tag is checked first and every later step is
-      # guarded on it.
-      - name: Check whether this tag already has a release
+      # failure of anything, and it must not overwrite assets somebody may already be
+      # pointing at, so the release is checked once and every later job is guarded on
+      # it.
+      - name: Check the release
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -63,31 +69,72 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
+  fetch:
+    name: Fetch ${{ matrix.section }}
+    needs: gate
+    if: needs.gate.outputs.exists == 'false'
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Every row here has a matching section in third_party/runtime.conf, and the
+          # script refuses bytes that do not match its pin - so a row whose section
+          # was removed fails instead of publishing something unpinned.
+          - section: cpu-win-x64
+            provider: cpu
+            platform: win-x64
+          - section: cpu-win-arm64
+            provider: cpu
+            platform: win-arm64
+          - section: cpu-linux-x64
+            provider: cpu
+            platform: linux-x64
+          - section: cpu-linux-arm64
+            provider: cpu
+            platform: linux-arm64
+          - section: dml-win-x64
+            provider: dml
+            platform: win-x64
+            dml_version: 1.15.2
+    steps:
       - uses: actions/checkout@v4
-        if: steps.check.outputs.exists == 'false'
 
-      # The script pulls from NuGet explicitly here: this job is what *proves* the
-      # pinned release can be rebuilt, so it must not read the release it is about to
-      # republish. The pin check inside the script fails the run if NuGet has served
-      # something else under 1.20.1.
-      - name: Fetch cpu
-        if: steps.check.outputs.exists == 'false'
+      # NuGet explicitly: this job is what *proves* the pinned release can be rebuilt,
+      # so it must not read the release it is about to publish.
+      - name: Fetch ${{ matrix.section }}
         shell: pwsh
-        run: >
-          ./tools/fetch_onnxruntime.ps1 -Provider cpu -Platform win-x64
-          -Destination staging/cpu -Source nuget
+        run: >-
+          ./tools/fetch_onnxruntime.ps1 -Provider ${{ matrix.provider }}
+          -Platform ${{ matrix.platform }}
+          -Destination staging/${{ matrix.section }} -Source nuget
+          ${{ matrix.dml_version && format('-DmlVersion {0}', matrix.dml_version) || '' }}
 
-      - name: Fetch dml
-        if: steps.check.outputs.exists == 'false'
-        shell: pwsh
-        run: >
-          ./tools/fetch_onnxruntime.ps1 -Provider dml -Platform win-x64
-          -Destination staging/dml -Source nuget -DmlVersion 1.15.2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-${{ matrix.section }}
+          path: staging/${{ matrix.section }}/*
+          if-no-files-found: error
+
+  stage:
+    name: Stage the assets under their pinned names
+    needs: [gate, fetch]
+    if: needs.gate.outputs.exists == 'false'
+    runs-on: ubuntu-22.04
+    steps:
+      # merge-multiple stays false so each artifact keeps its directory name and the
+      # section can be recovered from it.
+      - uses: actions/download-artifact@v4
+        with:
+          path: staging
+          pattern: runtime-*
+          merge-multiple: false
+
+      - uses: actions/checkout@v4
 
       # Asset names come from runtime.conf too, so the manifest a user reads and the
       # file they download cannot drift apart.
-      - name: Stage the assets under their pinned names
-        if: steps.check.outputs.exists == 'false'
+      - name: Copy each pinned file under its asset name
         shell: pwsh
         run: |
           Set-StrictMode -Version Latest
@@ -101,25 +148,26 @@ jobs:
             if ($line -match '^file\s*=\s*(\S+)\s+asset=(\S+)') {
               $name = $Matches[1]
               $asset = $Matches[2]
-              $src = Join-Path (Join-Path "staging" $section) $name
+              $src = Join-Path (Join-Path "staging" "runtime-$section") $name
               if (-not (Test-Path -LiteralPath $src)) {
-                throw "runtime.conf lists $name for ${section}, but staging/$section does not have it"
+                throw "runtime.conf lists $name for ${section}, but staging/runtime-$section does not have it"
               }
               Copy-Item -LiteralPath $src -Destination (Join-Path "dist" $asset)
               $count += 1
             }
           }
-          if ($count -ne 7) { throw "expected 7 pinned binaries, staged $count" }
+          # 4 (cpu win-x64) + 4 (cpu win-arm64) + 2 (linux-x64) + 2 (linux-arm64)
+          # + 3 (dml win-x64) = 15. A different count means a section was added or
+          # dropped without this workflow being updated.
+          if ($count -ne 15) { throw "expected 15 pinned binaries, staged $count" }
           Get-ChildItem dist | Select-Object Name, Length | Format-Table -AutoSize
-          Get-ChildItem dist | ForEach-Object {
+          $sums = Get-ChildItem dist | Sort-Object Name | ForEach-Object {
             "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
-          } | Tee-Object -FilePath dist/SHA256SUMS.txt
-          # The sums file must not list itself.
-          (Get-Content dist/SHA256SUMS.txt) -notmatch 'SHA256SUMS' |
-            Set-Content dist/SHA256SUMS.txt -Encoding utf8
+          }
+          $sums | Set-Content dist/SHA256SUMS.txt -Encoding utf8
+          Get-Content dist/SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v4
-        if: steps.check.outputs.exists == 'false'
         with:
           name: runtime-assets
           path: dist/*
@@ -127,8 +175,8 @@ jobs:
 
   publish:
     name: Publish the runtime assets
-    needs: pack
-    if: needs.pack.outputs.exists == 'false'
+    needs: [gate, stage]
+    if: needs.gate.outputs.exists == 'false'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -146,6 +194,14 @@ jobs:
             "onnxruntime-cpu-win-x64-1.20.1.lib"
             "onnxruntime_providers_shared-cpu-win-x64-1.20.1.dll"
             "onnxruntime_providers_shared-cpu-win-x64-1.20.1.lib"
+            "onnxruntime-cpu-win-arm64-1.20.1.dll"
+            "onnxruntime-cpu-win-arm64-1.20.1.lib"
+            "onnxruntime_providers_shared-cpu-win-arm64-1.20.1.dll"
+            "onnxruntime_providers_shared-cpu-win-arm64-1.20.1.lib"
+            "onnxruntime-cpu-linux-x64-1.20.1.so"
+            "onnxruntime_providers_shared-cpu-linux-x64-1.20.1.so"
+            "onnxruntime-cpu-linux-arm64-1.20.1.so"
+            "onnxruntime_providers_shared-cpu-linux-arm64-1.20.1.so"
             "onnxruntime-dml-win-x64-1.20.1.dll"
             "onnxruntime-dml-win-x64-1.20.1.lib"
             "DirectML-dml-win-x64-1.15.2.dll"
@@ -166,7 +222,7 @@ jobs:
           gh release create "${RUNTIME_TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
             --title "imageai-plugin runtime ${RUNTIME_TAG}" \
-            --notes "ONNX Runtime 运行库（不属于插件代码，故不在仓库里；仓库只留头文件与许可正文）。每个文件都是 NuGet \`microsoft.ml.onnxruntime(.directml)\` 1.20.1 win-x64 与 \`microsoft.ai.directml\` 1.15.2 的原样字节，\`third_party/runtime.conf\` 按 sha256 + 体积钉住。官方拉取方式：\`pwsh tools/fetch_onnxruntime.ps1\`。" \
+            --notes "ONNX Runtime 运行库（不属于插件代码，故不在仓库里；仓库只留头文件与许可正文）。全部字节来自 NuGet \`microsoft.ml.onnxruntime\` / \`microsoft.ml.onnxruntime.directml\` 1.20.1 与 \`microsoft.ai.directml\` 1.15.2，覆盖 win-x64（cpu/dml）、win-arm64、linux-x64、linux-arm64，\`third_party/runtime.conf\` 按 sha256 + 体积逐个钉住。官方拉取方式：\`pwsh tools/fetch_onnxruntime.ps1\`（默认 win-x64 cpu；其它平台用 \`-Platform\` / \`-Provider\`）。" \
             --generate-notes \
             dist/*
 
@@ -175,7 +231,7 @@ jobs:
   # an issue or it looks like "no run was created".
   notify-failure:
     name: Report a failed runtime run
-    needs: [pack, publish]
+    needs: [gate, fetch, stage, publish]
     if: failure()
     runs-on: ubuntu-22.04
     permissions:
@@ -185,7 +241,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          RESULTS: pack=${{ needs.pack.result }} publish=${{ needs.publish.result }}
+          RESULTS: gate=${{ needs.gate.result }} fetch=${{ needs.fetch.result }} stage=${{ needs.stage.result }} publish=${{ needs.publish.result }}
         run: |
           title="Runtime ${RUNTIME_TAG} failed"
           body="The runtime run for ${RUNTIME_TAG} failed: ${RUN_URL} (${RESULTS})"

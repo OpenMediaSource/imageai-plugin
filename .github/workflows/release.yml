@@ -93,6 +93,49 @@ jobs:
             exit 1
           fi
 
+  # The other half of "the runtime is a release asset": the pin is only worth
+  # having if a machine that never ran the publish workflow can still get those
+  # bytes. The publishing side checks the hashes before it uploads, which says the
+  # assets match the pin; this job asks the opposite question - does the download
+  # URL still hand back the pinned bytes? `-Source release` never falls back to
+  # NuGet, so a moved asset, a wrong tag or a truncated body fails here instead of
+  # at a user's first build. doc/imageai-plan.md §30.8 listed this as unproven
+  # because `release-assets.githubusercontent.com` is unreachable from the
+  # development machine; a runner is the only place it can be answered.
+  verify-runtime-release:
+    name: Runtime ${{ matrix.provider }}-${{ matrix.platform }} from the release
+    needs: verify-version
+    if: needs.verify-version.outputs.exists == 'false'
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - provider: cpu
+            platform: win-x64
+          - provider: cpu
+            platform: win-arm64
+          - provider: cpu
+            platform: linux-x64
+          - provider: cpu
+            platform: linux-arm64
+          - provider: dml
+            platform: win-x64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Download the pinned tree and check every hash
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'rt-${{ matrix.provider }}-${{ matrix.platform }}'
+          ./tools/fetch_onnxruntime.ps1 `
+            -Provider ${{ matrix.provider }} `
+            -Platform ${{ matrix.platform }} `
+            -Source release `
+            -Destination $dest
+
   windows-package:
     name: Windows x64 / ${{ matrix.variant }} bundle
     needs: verify-version
@@ -449,7 +492,7 @@ jobs:
   # of opening a second one.
   notify-failure:
     name: Report a failed release run
-    needs: [verify-version, windows-package, linux-package, windows-arm64-package, publish]
+    needs: [verify-version, verify-runtime-release, windows-package, linux-package, windows-arm64-package, publish]
     if: failure()
     runs-on: ubuntu-22.04
     permissions:
@@ -459,7 +502,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          RESULTS: verify=${{ needs.verify-version.result }} win-x64=${{ needs.windows-package.result }} linux=${{ needs.linux-package.result }} win-arm64=${{ needs.windows-arm64-package.result }} publish=${{ needs.publish.result }}
+          RESULTS: verify=${{ needs.verify-version.result }} runtime-from-release=${{ needs.verify-runtime-release.result }} win-x64=${{ needs.windows-package.result }} linux=${{ needs.linux-package.result }} win-arm64=${{ needs.windows-arm64-package.result }} publish=${{ needs.publish.result }}
         run: |
           title="Release ${RELEASE_TAG} failed"
           body="The release run for ${RELEASE_TAG} failed: ${RUN_URL} (${RESULTS})"

@@ -1,5 +1,5 @@
 # Tag-triggered release: build one bundle per supported platform and runtime, and
-# attach them plus a SHA256 checksum file to a draft GitHub Release.
+# attach them plus a SHA256 checksum file to a published GitHub Release.
 #
 # Flow this workflow enforces:
 #   1. bump the version in CMakeLists.txt (`project(imageai-plugin VERSION
@@ -478,9 +478,12 @@ jobs:
           sha256sum "${expected[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      # Draft on purpose: the maintainer checks the notes (installed backend,
-      # known limits of this machine's DML support) before publishing.
-      - name: Create draft release
+      # Published, not draft. A draft release and every asset on it answer 404 to
+      # anyone without a token - the lesson `weights-v1` taught (§24.10) and the
+      # reason `weights.yml` stopped making drafts. A bundle nobody can download is
+      # not a release, and the notes here are generated from the commits rather than
+      # written by hand, so there is nothing to proofread before it goes out.
+      - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -489,7 +492,6 @@ jobs:
             --title "imageai-plugin ${RELEASE_TAG}" \
             --notes "AI 图像插件（超分 / 修复 / 去噪），进程外加载，供 ImageViewer 及其宿主使用。四个平台各一个包，每个包都带本平台自己的推理运行库 ONNX Runtime：\`imageai-plugin-win-x64-<version>.zip\`、\`imageai-plugin-win-arm64-<version>.zip\`、\`imageai-plugin-linux-x64-<version>.zip\`、\`imageai-plugin-linux-arm64-<version>.zip\`。另有一个 \`win-x64-dml.zip\`（与 win-x64 那包插件相同，额外带 DirectML，能用 GPU 的机器更快，没有可用 GPU 时回落 CPU 并说明原因）；DirectML 只有 Windows x64 版本，其他平台没有 DML 包。包内不含模型权重，权重由清单 \`models/models.conf\` 指向，见仓库 README。" \
             --generate-notes \
-            --draft \
             dist/*.zip dist/SHA256SUMS.txt
 
   # A failed publish is otherwise invisible outside the Actions tab: the API this

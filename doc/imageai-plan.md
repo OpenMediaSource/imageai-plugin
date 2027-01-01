@@ -2156,7 +2156,8 @@ connection could not be established`）。这条路径因此在本机**无法**�
 ### 30.5 `runtime.yml`
 
 与 `weights.yml` 同型：`runtime-v*` tag 触发（外加 `workflow_dispatch` 填 tag）→ `gate` 作业用
-`gh release view` 守卫（已有 release 就什么都不做）→ `fetch` 作业按 matrix 取五个 section（每行
+`gh release view` 守卫（**资产数够 16 才跳过**，只建了一半的 release 不算完成）→ `fetch` 作业按 matrix
+取五个 section（每行
 `-Provider` / `-Platform` / `-Destination staging/<section>`，全部 `-Source nuget`）→ `stage` 作业按
 `runtime.conf` 里 `asset=` 的名字落到 `dist/`（断言恰好 **15** 个，少一个就失败）→ `SHA256SUMS.txt` →
 `publish` 作业发布（**published 而非 draft**，draft 的资产对无 token 的人返回 404，而清单指的就是它）
@@ -2179,6 +2180,26 @@ cpu 分支不经过那段循环，所以推送前那次「只跑 cpu」的试跑
 
 `runtime-v2` 把覆盖扩到四平台五 section：`fetch` 的 matrix 五行并行，`stage` 收齐 15 个后一次发布。
 审计口径不变——每个文件在离开 runner 之前都已经和 `runtime.conf` 的 sha256 对过一次。
+
+#### 五行的作业是怎么调的（三次真跑，三个真缺陷）
+
+第一次（`Pack` 阶段）：五个 `Fetch` 全绿（pin 在 runner 上成立），`Stage` 死。原因不是脚本，而是
+`actions/checkout` 默认 `git clean -ffdx`——下载 artifact 的步骤在前、checkout 在后，刚落到
+`staging/` 的目录被 checkout 清掉了。改顺序即可。
+
+第二次：`Stage` 绿（15 个文件 + `SHA256SUMS.txt`），`Publish` 死：
+`Post https://uploads.github.com/…/assets?name=include: read dist/include: is a directory`。
+`download-artifact` 不写 `name:` 时会把这次 run 的**所有** artifact 合进同一个目录——五个
+per-section 的 artifact 各自带一个 `include/`（取运行时的脚本把头部也拷进了树里），于是 `dist/` 里多了
+一个目录，`gh release … dist/*` 把它当资产传。改成 `name: runtime-assets` 就只拿 stage 过的那一份。
+
+第三次：`gh release create` 是「先把 release 建出来、再逐个传资产」，所以第二次那个失败留下了**一个
+真的、只有部分资产的 release**。于是守卫从「release 存在就跳过」改成「资产数 ≥ 16 才跳过」，发布步骤
+改成「已存在就 `gh release upload --clobber` + `gh release edit` 补齐」。第三次一次过，16 个资产齐。
+
+还有一条管理上的事实：这个客户端能读 issue 和 check-run 注解，读不到 job 日志。所以发布步骤把
+`gh release` 的 stderr 兜住、用 `::error title=…::` 抛成注解——上面第二条那个 `dist/include` 就是从
+注解里读出来的，否则只剩一句 `Process completed with exit code 1`，一轮 4 分钟的试跑换不来任何信息。
 
 ### 30.6 顺手修掉的一个真 bug
 
@@ -2221,6 +2242,9 @@ blob）。`weights-v2`/`weights-v3` 指向的提交也被重写，tag 再推一�
    成功——也就是说「仓库里没有二进制、仍然能构建」这件事在 runner 上过了（`auto` 通道；没有逐行核
    日志，所以这里不区分它是走了资产还是回落了 NuGet）；
 3. `Runtime` 作业（`Pack` + `Publish`）成功，release 上 7 个二进制 + `SHA256SUMS.txt`。
+
+四平台的 `runtime-v2` 重跑之后同样成立：五个 `Fetch` 各自按 pin 校验通过、`Stage` 收到 15 个、
+`Publish` 上传后 release 上 16 个资产（15 二进制 + `SHA256SUMS.txt`），体积与 §30.2 的表逐个一致。
 
 `runtime-v1` 被重指过一次（第一次运行死在 dml 分支的 `$source` 撞名，见 §30.5）：tag 已经推上去、
 release 还没建，所以守卫当时是空转的；这也正是「先查 release 再动手」那条守卫存在的意义——如果

@@ -2115,6 +2115,18 @@ onnx runtime 1.20.1 (win-x64, cpu, from nuget) -> ...
 局限：只有 `win-x64` 进 pin（release 只发这一套）。`-Platform linux-x64` / `win-arm64` 仍是
 NuGet 直取、不校验，和 §25.3 的行为一致。
 
+**发布后又量到一个反向事实**：这台机器连不上 release 资产的宿主机。发布完成后 `-Source release`
+在这里失败：
+
+```text
+curl: (7) Failed to connect to release-assets.githubusercontent.com port 443 after 2039 ms
+```
+
+也就是说 `api.github.com` 与 `git@ssh.github.com` 通、`release-assets.githubusercontent.com` 不通；
+`Invoke-WebRequest` 报的是同一件事的另一种说法（`远程主机强迫关闭了一个现有的连接`）。这条路径因此
+在本机**无法**被证到字节级，`auto`（先试资产、不通就回落 NuGet 并过同一条 pin）才是这类网络的唯一
+可用模式。这也解释了为什么回落分支不是「顺手的兜底」而是必需。
+
 ### 30.5 `runtime.yml`
 
 与 `weights.yml` 同型：`runtime-v*` tag 触发（外加 `workflow_dispatch` 填 tag）→ `gh release view`
@@ -2123,6 +2135,16 @@ NuGet 直取、不校验，和 §25.3 的行为一致。
 发布（**published 而非 draft**，draft 的资产对无 token 的人返回 404，而清单指的就是它）→ 失败开 issue。
 
 这里故意用 `-Source nuget` 而不是 `auto`：这个作业存在的意义就是证明「pin 能从公开源重建」。
+
+第一次真跑就抓到一个只在 dml 分支上的 bug：脚本里拷 DirectML 许可正文的循环用了 `$source`，而
+PowerShell 大小写不敏感，`$source` 会落到 `-Source` 这个带 `ValidateSet` 的参数上，赋值直接把作业打死
+（`Fetch dml` 失败，`The variable cannot be validated … not a valid value for the Source variable`）。
+cpu 分支不经过那段循环，所以推送前那次「只跑 cpu」的试跑只证了一半。改名 `$docSource` 后
+`-Provider dml -Source nuget` 三个 pin 全过（`fix(tools): rename the dml licence local`）。
+
+重跑时 `runtime-v1` 被重指到修复提交（tag 已推、release 未建，守卫当时是空转的），随后
+`Pack` + `Publish` 一起成功，release 上 7 个二进制 + `SHA256SUMS.txt` 共 8 个资产，体积与 pin 逐个
+一致（11 569 696 / 2 124 / 22 048 / 2 314 / 14 682 160 / 3 198 / 18 527 264）。
 
 ### 30.6 顺手修掉的一个真 bug
 
@@ -2158,10 +2180,24 @@ NuGet 直取、不校验，和 §25.3 的行为一致。
 blob）。`weights-v2`/`weights-v3` 指向的提交也被重写，tag 再推一遍会触发 CI，但守卫会看到 release
 已存在而跳过（§24.13 的老结论）。
 
+改完后的三条证据：
+
+1. `git rev-list --all --objects` 对 7 个路径 0 命中，`.git` 78.6 MB → 0.8 MB；
+2. `main` 上的 CI 全绿，其中 Windows 的 cpu 与 dml 两个变体都多了 `Fetch the ONNX Runtime` 一步并
+   成功——也就是说「仓库里没有二进制、仍然能构建」这件事在 runner 上过了（`auto` 通道；没有逐行核
+   日志，所以这里不区分它是走了资产还是回落了 NuGet）；
+3. `Runtime` 作业（`Pack` + `Publish`）成功，release 上 7 个二进制 + `SHA256SUMS.txt`。
+
+`runtime-v1` 被重指过一次（第一次运行死在 dml 分支的 `$source` 撞名，见 §30.5）：tag 已经推上去、
+release 还没建，所以守卫当时是空转的；这也正是「先查 release 再动手」那条守卫存在的意义——如果
+反过来的顺序，重指 tag 就会去覆盖别人可能已经在用的资产。
+
 ### 30.8 没做 / 没证
 
-- `runtime.yml` 没有真正跑过（`runtime-v1` 这个 tag 还没推）。本机只证到「脚本两侧与 pin 一致」，
-  runner 上的 `pwsh` + NuGet 可达性属于未证部分——和 §24 第一次发权重时同一类风险。
+- `-Source release` 这条路在本机证不到（§30.4：`release-assets.githubusercontent.com` 不可达）。
+  资产内容由发布作业自己的 pin 校验 + 发布后逐个核对体积来保证，**没有**在本机重新下载比对过一次。
 - `linux-x64` / `win-arm64` 的 ORT 仍由 CI 直取 NuGet，没进 pin；要进就得给 release 加跨平台资产。
 - 仓库若另有镜像（Gitee），需要同样的 force push，否则镜像仍带着这 44.9 MB。
 - 二进制**不在** `runtime.yml` 里做代码签名或校验签名，只有 sha256。
+- GitHub 侧的对象回收是惰性的：改写并强推后 API 的 `size` 仍报 ~17 MB（本地 `.git` 已是 0.8 MB），
+  这个数要等他们对不可达对象做一次清理才会掉下来。

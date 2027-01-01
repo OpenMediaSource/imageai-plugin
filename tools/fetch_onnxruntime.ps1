@@ -220,13 +220,15 @@ if (-not $fetched)
         if (-not (Test-Path -LiteralPath $dmlDll)) { throw "no x64-win DirectML.dll in $dmlPackage.$DmlVersion" }
         Copy-Item -LiteralPath $dmlDll -Destination $Destination -Force
         # The DirectML terms travel with the tree rather than staying inside a temp
-        # extraction nobody sees.
+        # extraction nobody sees. (`$docSource`, not `$source`: PowerShell is case
+        # insensitive, so `$source` here would collide with the `-Source` parameter
+        # and die on its ValidateSet the moment the dml path runs.)
         foreach ($doc in @{ "LICENSE.txt" = "LICENSE-directml.txt"; "ThirdPartyNotices.txt" = "ThirdPartyNotices-directml.txt" }.GetEnumerator())
         {
-            $source = Join-Path $dmlExtract $doc.Key
-            if (Test-Path -LiteralPath $source)
+            $docSource = Join-Path $dmlExtract $doc.Key
+            if (Test-Path -LiteralPath $docSource)
             {
-                Copy-Item -LiteralPath $source -Destination (Join-Path $Destination $doc.Value) -Force
+                Copy-Item -LiteralPath $docSource -Destination (Join-Path $Destination $doc.Value) -Force
             }
         }
     }

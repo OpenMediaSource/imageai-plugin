@@ -207,10 +207,10 @@ if(IMAGEAI_BUILD_TESTS)
         # but it moves by one whenever a fixture is added, so update it deliberately
         # (fixtures 1..5 -> 6 when restore-sharp3 landed, doc 27).
         #
-        # Both entries need `tests/models` to exist at configure time: with no
+        # All three entries need `tests/models` to exist at configure time: with no
         # fixtures the table is legitimately empty ("0 row(s)"), so the row-count
         # assertion would fail for a reason that has nothing to do with the code. A
-        # checkout that never ran tools/make_test_model.py gets these two skipped
+        # checkout that never ran tools/make_test_model.py gets these skipped
         # with a note; CI generates the fixtures before configuring on every job
         # that can open a model, so the gate is never silently narrowed there.
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/models/models.conf")
@@ -224,6 +224,16 @@ if(IMAGEAI_BUILD_TESTS)
             set_tests_properties(imageai_compare_budget_shrink PROPERTIES
                 ENVIRONMENT "IMAGEAI_MODELS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/models"
                 PASS_REGULAR_EXPRESSION "64->28")
+            # `--no-whole` has no verdict to assert (it compares nothing), so the gate
+            # is that the rows still run and say why the comparison is missing (CTest's
+            # exit check already covers "a row failed"); a flag that silently claimed
+            # `exact` would not print this column value at all. Row count is left to
+            # imageai_compare_budget_fits, which owns it and moves when fixtures do.
+            add_test(NAME imageai_compare_no_whole
+                COMMAND imageai_compare --synth 96x64 --all-models --vram 1024 --no-whole)
+            set_tests_properties(imageai_compare_no_whole PROPERTIES
+                ENVIRONMENT "IMAGEAI_MODELS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/models"
+                PASS_REGULAR_EXPRESSION "n/a \\(--no-whole\\)")
         else()
             message(STATUS "tests/models/models.conf is absent: skipping the "
                 "imageai_compare budget tests (run tools/make_test_model.py --out "

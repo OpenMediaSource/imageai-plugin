@@ -1811,6 +1811,8 @@ restore`），没有任何权重能让它真跑。本轮补上，但先踩掉了
 receptive global / backends cpu`。DML 未验证，按既有口径只声明 cpu——SCUNet 就是在 DML 上崩过
 （§24.13），没测过的后端不声明。
 
+表里第一行那个 `worst 40 step` 现在是断言而不是数字：`imageai_restore_seam`（§29）。
+
 ### 26.4 交付与它写明的限制
 
 - 权重 275 371 113 B、sha256 `00c0729…4330cd`，MIT（上游 `megvii-research/NAFNet`）。
@@ -1981,3 +1983,60 @@ configure 阶段对候选解释器（先 `Python3_EXECUTABLE`，再 PATH 上的 
   能出这些数但没有断言；接缝的字节级断言靠的是 `restore-sharp3` 夹具（§27.2），真权重的接缝
   没有阈值。
 
+## 29. 真权重的接缝也有了阈值（2027-01-01）
+
+§28.4 留的第二项：§26.3 量出 `worst 40 step, mean 0.886 step`，但那个数只在文档里——`imageai_compare`
+能算出来，却没有东西比对它。夹具那条字节级断言（§27.2）只证明「分块 == 单遍」这条代码路径没坏，
+不证明 `nafnet-gopro` 这个权重在分块下的接缝还在可接受范围内。
+
+### 29.1 门槛怎么定
+
+工具侧的 `--max-step` 与 `--inset` 早就有了（§21 那一轮加的），缺的只是把它们组合成一条 ctest：
+
+```
+imageai_compare --op restore --model nafnet-gopro \
+    --tile 128 --halo 16 --inset 16 --max-step 48 \
+    --in tests/fixtures/photo320.ppm
+```
+
+- `--inset 16`：每条边挖掉 16 px。那一圈是分块器自己补的 padding，压根没有参考值可比，留着
+  只会把「补边」算成「接缝」（SCUNet 的 19 step 就是这么来的，§21）。
+- `--max-step 48`：记录值 40 再加五分之一。同一个浮点图换一套 BLAS 挪一两步不算问题；而 halo
+  一旦盖不住网络的感受野，差的是几百步，所以这点余量不会把门磨钝。
+
+本机实测（`build-win-x64` Release，CPU EP）：
+
+```
+timing   : whole  1778.07 ms, tiled  2903.86 ms in 9 tile(s) (322.65 ms/tile)
+tiling   : 98610 of 331776 byte(s) differ, first at 20544, worst 40 step, mean 0.886 step
+seam     : within tolerance (worst 40 step vs --max-step 48)
+```
+
+行数与 §26.3 逐字相同（最差 40、均值 0.886、每块 322.65 ms），也就是说这张表同样是这张图这版
+权重上量出来的。反向验证：`--max-step 39` → `seam : above tolerance (worst 40 step vs
+--max-step 39)`，退出码 6。
+
+### 29.2 为什么断言的是「最差」而不是「均值」
+
+`mean 0.886 step` 看着更漂亮，但它盖得住问题：9 万多个字节差里大部分是 1~2 步的舍入，真正说明
+接缝是否受控的是最差那一处。所以门设在 worst 上，均值只作为日志留痕——如果哪天均值明显涨而最差
+没变，那是「差异变多」，属于另一类问题，不该由这条断言替它报警。
+
+### 29.3 注册条件与代价
+
+`imageai_restore_seam`（`CMakeLists.txt`）与 §28 的 baseline 共用同一对素材变量
+`IMAGEAI_RESTORE_WEIGHT` / `IMAGEAI_RESTORE_PHOTO`，同样在缺素材时不注册；它不需要 Python，
+只需要 `--max-step` 的判定和 `IMAGEAI_MODELS_DIR` 指向 `model/`。本机耗时 10.0 s（整图一遍
+1.8 s + 9 块 2.9 s + 275 MB 权重加载）。
+
+本机 `ctest` 9 条全绿，总 25.59 s；其中 `imageai_restore_seam` 10.00 s、`imageai_restore_baseline`
+14.60 s，其余 7 条合计约 1 s。这两条的代价就是「本机复核」的代价，CI 不跑（拿不到 275 MB）。
+
+### 29.4 仍未覆盖的部分
+
+- 只锁了 `tile 128 / halo 16` 这一种画布。§26.3 说别的画布「都不收敛」（96→42、112→38、128→62、
+  144→30），那四个数没有逐个断言——真按四个画布各跑一条，本机要多花约 40 s，收益是多抓到「某个
+  画布变差」，暂时不划算。
+- DML 后端上的接缝没测（`nafnet-gopro` 清单只声明 cpu，见 §26.3）。
+- 分块接缝的绝对正确性只有 `restore-sharp3` 夹具那条字节级断言管（§27.2）；真权重这边是「阈值
+  内」而不是「相同」，这是权重本身感受野为全局决定的，不是可以调掉的。

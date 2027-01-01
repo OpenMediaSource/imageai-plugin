@@ -240,14 +240,36 @@ if(IMAGEAI_BUILD_TESTS)
                 "tests/models, then re-configure)")
         endif()
 
-        # The restore quality table (doc 26.2, restated in 28) needs the 262 MiB
-        # nafnet-gopro weight and a real photograph, so it is skipped unless both
-        # are on disk; a checkout that only ran tools/make_test_model.py has no
-        # 275 MB blob and no reason to download one. tools/restore_baseline.py
-        # reproduces the recorded PSNR per degenerate case and fails when any of
-        # them drifts by more than the tolerance, which is the point: replacing
-        # the weight or moving to another ONNX Runtime must re-earn these numbers
-        # rather than inherit them.
+        # Two entries below share the same 275 MB weight and the same photograph:
+        # the PSNR table (doc 26.2 / 28) and the seam tolerance (doc 26.3 / 29).
+        # Both are skipped unless the pair is on disk - a checkout that only ran
+        # tools/make_test_model.py has no 275 MB blob and no reason to fetch one.
+        set(IMAGEAI_RESTORE_WEIGHT
+            "${CMAKE_CURRENT_SOURCE_DIR}/model/nafnet-gopro.onnx")
+        set(IMAGEAI_RESTORE_PHOTO
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/photo320.ppm")
+
+        # The seam threshold: `--inset 16` throws away the band the tiler pads
+        # itself, so what is left is seam and only seam. Recorded worst step is 40
+        # at tile 128 / halo 16 (doc 26.3); 48 is that plus a fifth, because the
+        # same float graph on another BLAS can move by a step or two without
+        # anything being wrong. A halo that stops covering the network's reach
+        # misses by hundreds, so the margin does not blunt the gate.
+        if(EXISTS "${IMAGEAI_RESTORE_WEIGHT}" AND EXISTS "${IMAGEAI_RESTORE_PHOTO}")
+            add_test(NAME imageai_restore_seam
+                COMMAND imageai_compare --op restore --model nafnet-gopro
+                    --tile 128 --halo 16 --inset 16 --max-step 48
+                    --in "${IMAGEAI_RESTORE_PHOTO}")
+            set_tests_properties(imageai_restore_seam PROPERTIES
+                ENVIRONMENT "IMAGEAI_MODELS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/model"
+                TIMEOUT 600
+                PASS_REGULAR_EXPRESSION "seam *: within tolerance")
+        endif()
+
+        # The quality table: tools/restore_baseline.py reproduces the recorded PSNR
+        # per degenerate case and fails when any of them drifts by more than the
+        # tolerance, which is the point - replacing the weight or moving to another
+        # ONNX Runtime must re-earn these numbers rather than inherit them.
         find_package(Python3 COMPONENTS Interpreter QUIET)
         # Found is not enough, and neither is preferring one: this machine carries
         # two interpreters, and the one CMake picks (D:/Python/install) has neither
@@ -278,13 +300,13 @@ if(IMAGEAI_BUILD_TESTS)
         endforeach()
 
         if(IMAGEAI_BASELINE_PYTHON
-           AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/model/nafnet-gopro.onnx"
-           AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/photo320.ppm")
+           AND EXISTS "${IMAGEAI_RESTORE_WEIGHT}"
+           AND EXISTS "${IMAGEAI_RESTORE_PHOTO}")
             add_test(NAME imageai_restore_baseline
                 COMMAND "${IMAGEAI_BASELINE_PYTHON}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tools/restore_baseline.py"
-                    --weight "${CMAKE_CURRENT_SOURCE_DIR}/model/nafnet-gopro.onnx"
-                    --in "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/photo320.ppm")
+                    --weight "${IMAGEAI_RESTORE_WEIGHT}"
+                    --in "${IMAGEAI_RESTORE_PHOTO}")
             set_tests_properties(imageai_restore_baseline PROPERTIES
                 TIMEOUT 900
                 PASS_REGULAR_EXPRESSION "baseline: ok")

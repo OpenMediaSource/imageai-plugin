@@ -53,6 +53,22 @@ if(IMAGEAI_ORT_DIR AND EXISTS "${IMAGEAI_ORT_DIR}/include/onnxruntime_cxx_api.h"
     set(IMAGEAI_WITH_ORT ON)
 else()
     set(IMAGEAI_WITH_ORT OFF)
+    # "No runtime at all" is a supported configuration (a clone before the fetch
+    # script, the deliberate no-engine CI job). "Binaries but no headers" is not: it
+    # means a fetch landed the .so/.dll without the include/ tree, and the honest
+    # answer is an error here. Before this check, the v0.2.4 release run built three
+    # engine-less bundles and only failed later, at the 「was the runtime staged」
+    # assert - which says nothing about why.
+    foreach(_probe libonnxruntime.so onnxruntime.dll)
+        if(EXISTS "${IMAGEAI_ORT_DIR}/${_probe}")
+            message(FATAL_ERROR
+                "imageai: ${IMAGEAI_ORT_DIR} has ${_probe} but no include/"
+                "onnxruntime_cxx_api.h, so the engine would be switched off and the "
+                "bundle would ship without it. The release assets carry only the "
+                "binaries; run tools/fetch_onnxruntime.ps1 (it copies the tracked "
+                "headers in) or point -DIMAGEAI_ORT_DIR at a complete tree.")
+        endif()
+    endforeach()
     message(STATUS
         "imageai: no ONNX Runtime at ${IMAGEAI_ORT_DIR}; building without an "
         "inference engine (run tools/fetch_onnxruntime.ps1, then reconfigure)")

@@ -286,8 +286,11 @@ jobs:
         run: |
           set -eu
           found=$(find build-${{ matrix.arch }} -name 'libonnxruntime.so' -print -quit)
+          if [ -z "$found" ]; then
+            echo "::error::no libonnxruntime.so was staged next to the plugin - configure ran without the engine (a fetched tree that carries only the release binaries and no include/ headers used to do exactly that)"
+            exit 1
+          fi
           echo "staged runtime: $found"
-          test -n "$found"
 
       - name: Generate test fixtures
         run: python tools/make_test_model.py --out tests/models
@@ -389,7 +392,7 @@ jobs:
           $found = Get-ChildItem -Path build-win-arm64 -Recurse -Filter onnxruntime.dll |
             Select-Object -First 1
           if (-not $found) {
-            Write-Host "::error::No onnxruntime.dll was staged next to the binaries"
+            Write-Host "::error::No onnxruntime.dll was staged next to the binaries - configure ran without the engine (a fetched tree that carries only the release binaries and no include/ headers used to do exactly that)"
             exit 1
           }
           "staged runtime: $($found.FullName)"

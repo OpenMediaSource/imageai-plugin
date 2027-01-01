@@ -137,6 +137,32 @@ if ($pin -and $pin.version -ne $Version)
     $pin = $null
 }
 
+# Headers are not release assets: they are identical on every platform, so they are
+# tracked once (`third_party/onnxruntime/include`, plus the DirectML variant's own
+# copy). A tree fetched from the release therefore arrives with binaries and no
+# headers - and CMake then turns IMAGEAI_WITH_ORT off, builds happily, and the bundle
+# ships with no engine in it. That is exactly what the first v0.2.4 run did to the
+# win-arm64 and both Linux bundles. Copy the tracked headers in, and refuse to mix
+# two versions instead of silently producing an engine-less tree.
+$headerRoot = Join-Path $root $(if ($Provider -eq "dml") { "third_party\onnxruntime-dml" } else { "third_party\onnxruntime" })
+$headerProbe = Join-Path $Destination "include\onnxruntime_cxx_api.h"
+if (-not (Test-Path -LiteralPath $headerProbe))
+{
+    $versionFile = Join-Path $headerRoot "VERSION"
+    $tracked = if (Test-Path -LiteralPath $versionFile) { (Get-Content -LiteralPath $versionFile -TotalCount 1) } else { "" }
+    if ($tracked -notmatch [regex]::Escape(" $Version "))
+    {
+        throw "the tracked headers belong to '$tracked' but -Version $Version was asked for; headers and binaries would come from different releases"
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $headerRoot "include")))
+    {
+        throw "no headers in $Destination and none tracked at $headerRoot\include - this tree cannot be built against"
+    }
+    New-Item -ItemType Directory -Force -Path (Join-Path $Destination "include") | Out-Null
+    Copy-Item -Path (Join-Path $headerRoot "include\*.h") -Destination (Join-Path $Destination "include") -Force
+    Write-Host "copied the tracked headers ($tracked) into $Destination\include"
+}
+
 $fetched = $false
 if ($pin -and $Source -ne "nuget")
 {

@@ -229,6 +229,61 @@ if(IMAGEAI_BUILD_TESTS)
                 "imageai_compare budget tests (run tools/make_test_model.py --out "
                 "tests/models, then re-configure)")
         endif()
+
+        # The restore quality table (doc 26.2, restated in 28) needs the 262 MiB
+        # nafnet-gopro weight and a real photograph, so it is skipped unless both
+        # are on disk; a checkout that only ran tools/make_test_model.py has no
+        # 275 MB blob and no reason to download one. tools/restore_baseline.py
+        # reproduces the recorded PSNR per degenerate case and fails when any of
+        # them drifts by more than the tolerance, which is the point: replacing
+        # the weight or moving to another ONNX Runtime must re-earn these numbers
+        # rather than inherit them.
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        # Found is not enough, and neither is preferring one: this machine carries
+        # two interpreters, and the one CMake picks (D:/Python/install) has neither
+        # numpy nor onnxruntime while the one on PATH has both. So take the first
+        # candidate that can actually import both. A test that cannot import its
+        # dependency never measured anything, and its red would say nothing about
+        # the weight, so it is not registered at all rather than registered failing.
+        set(IMAGEAI_BASELINE_PYTHON "")
+        set(IMAGEAI_BASELINE_CANDIDATES "")
+        if(Python3_Interpreter_FOUND)
+            list(APPEND IMAGEAI_BASELINE_CANDIDATES "${Python3_EXECUTABLE}")
+        endif()
+        find_program(IMAGEAI_BASELINE_PATH_PYTHON NAMES python3 python)
+        if(IMAGEAI_BASELINE_PATH_PYTHON)
+            list(APPEND IMAGEAI_BASELINE_CANDIDATES
+                "${IMAGEAI_BASELINE_PATH_PYTHON}")
+        endif()
+        foreach(candidate IN LISTS IMAGEAI_BASELINE_CANDIDATES)
+            if(NOT IMAGEAI_BASELINE_PYTHON)
+                execute_process(
+                    COMMAND "${candidate}" -c "import numpy, onnxruntime"
+                    RESULT_VARIABLE IMAGEAI_BASELINE_IMPORT_RESULT
+                    OUTPUT_QUIET ERROR_QUIET)
+                if(IMAGEAI_BASELINE_IMPORT_RESULT EQUAL 0)
+                    set(IMAGEAI_BASELINE_PYTHON "${candidate}")
+                endif()
+            endif()
+        endforeach()
+
+        if(IMAGEAI_BASELINE_PYTHON
+           AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/model/nafnet-gopro.onnx"
+           AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/photo320.ppm")
+            add_test(NAME imageai_restore_baseline
+                COMMAND "${IMAGEAI_BASELINE_PYTHON}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/restore_baseline.py"
+                    --weight "${CMAKE_CURRENT_SOURCE_DIR}/model/nafnet-gopro.onnx"
+                    --in "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/photo320.ppm")
+            set_tests_properties(imageai_restore_baseline PROPERTIES
+                TIMEOUT 900
+                PASS_REGULAR_EXPRESSION "baseline: ok")
+        else()
+            message(STATUS "restore baseline test skipped: interpreter "
+                "'${IMAGEAI_BASELINE_PYTHON}' (empty when none of "
+                "${IMAGEAI_BASELINE_CANDIDATES} can import numpy and onnxruntime). "
+                "Fetch the weight with tools/fetch_models.ps1, then re-configure.")
+        endif()
     endif()
 endif()
 

@@ -1728,7 +1728,8 @@ restore`），没有任何权重能让它真跑。本轮补上，但先踩掉了
 | nafnet-gopro-w64 | 45.90 | 30.60 (−1.47) | 30.67 (**+1.50**) | **5.78** (−28.33) | **5.75** (−22.37) | **5.21** (−22.74) |
 
 （数字是 PSNR/SSIM 里的 PSNR，dB；括号是相对输入的增益。探针脚本走 onnxruntime 直连，输入
-[0,1] NCHW，与插件 `backend_ort.cpp` 的预处理一致。）
+[0,1] NCHW，与插件 `backend_ort.cpp` 的预处理一致。表里 `nafnet-gopro-w64` 那一行现在由
+`tools/restore_baseline.py` 复算，六个场景逐位相同——见 §28。）
 
 三件事由此定下来：
 
@@ -1841,5 +1842,86 @@ superres > denoise > restore 的次序（`OpRank`），所以无参数那条 CI 
 
 - 真权重 `nafnet-gopro` 在 restore 路径上的质量没有任何自动检查——CI 拿不到 275 MB 资产，
   §26.2 的表仍然是手工测的。要把这条也变成回归，需要把真实照片裁切与期望阈值一起入库（下一步）。
+  （已完成，见 §28：`tools/restore_baseline.py` + `tests/fixtures/photo320.ppm` +
+  `imageai_restore_baseline`。）
 - `restore` 的 DML 后端、arm64 上的 restore 行为都没测。CI 的 arm64 job 跑的是同一个 ctest，
   所以夹具这条在 arm64 上是覆盖到的，真权重不是。
+
+## 28. 把 §26.2 的质量表变成可复跑用例（2027-01-01）
+
+§27.5 留的第三项：`nafnet-gopro` 的质量数字是现场跑出来的，表在文档里，但没有东西能重新算出
+它。换权重、换 ONNX Runtime 版本、换机器时，「1.50 dB」这句话无法被推翻也无法被确认——这正是
+上一轮出过错的地方（§26.1：拿合成夹具量出「四个候选全坏」的假结论）。
+
+### 28.1 `tools/restore_baseline.py`
+
+把当初的一次性探针搬进仓库，并且把 §26.2 的数字一并写进脚本作为期望值：
+
+```
+python tools/restore_baseline.py
+python tools/restore_baseline.py --weight model/nafnet-gopro.onnx \
+    --in tests/fixtures/photo320.ppm --tolerance 0.25
+```
+
+六个退化场景（clean / blur σ2 / blur σ3 / noise σ5 / noise σ10 / blur σ3 + noise σ5）逐一跑
+restore，打印「输入 PSNR、输出 PSNR、增益、记录值、结论」，任一场景偏离记录值超过
+`--tolerance`（默认 0.20 dB）就以退出码 1 结束，并点名是哪个场景漂了。数学照抄探针：同样的
+`gaussian_blur`（3σ 截断、edge padding、+0.5 再截断到 uint8）、同样的 `np.random.default_rng(7)`
+且**场景顺序不变**（噪声抽样按 dict 顺序消耗，换顺序就换输入，漂移的原因就不再是权重）。
+
+本机实测（2027-01-01，`build-win-x64` Release，CPU EP）：
+
+```
+case                      in psnr   out psnr    delta   recorded verdict
+clean                       99.00      45.90   -53.10       45.9     ok
+blur s=2                    32.08      30.60    -1.47       30.6     ok
+blur s=3                    29.17      30.67    +1.50      30.67     ok
+noise s=5                   34.10       5.78   -28.33       5.78     ok
+noise s=10                  28.12       5.75   -22.37       5.75     ok
+blur s=3 + noise s=5        27.95       5.21   -22.74       5.21     ok
+baseline: ok (all 6 cases within 0.20 dB)
+```
+
+六个数与 §26.2 逐位相同，即那张表是从这张图这版权重上量出来的，不是抄错的。反向验证：
+`--tolerance -0.01` → `baseline: drift beyond -0.01 dB in 6 case(s)`，退出码 1，说明门不是白设的。
+
+`noise s=5/10` 这两行期望值只有 5.78 / 5.75 dB，看着像「期望崩」，但它就是记录值：§26.2 的结论
+是「含噪输入必先走去噪」，把崩溃也钉成数字，是为了让「哪天它不崩了」也成为一次需要人看一眼的
+变化，而不是悄悄变好。
+
+### 28.2 夹具：一张真照片，307 KB
+
+`tests/fixtures/photo320.ppm`，320x320 8-bit P6，307 215 B，即 §26.2 量过的那张：ImageViewer
+仓库自己的测试图 `resource/testImage/test_bridge.png`（1920x1080）经 ffmpeg 转 PPM 后从
+(800,380) 居中裁 320。出处是自己仓库的既有测试素材，不再有第三方授权问题——这也是继续用这张图
+而不是另找一张的原因：换图就得重测整张表，而那张表已经是发布决策的依据。
+
+为什么不压缩或转 PNG：`imageai_compare` 与探针读的都是 P6 PPM，仓库里没有图像编解码依赖，
+引入 PNG 解码只为 300 KB 的夹具不划算；`.gitignore` 也没有拦 `tests/fixtures/`。
+
+### 28.3 ctest 入口与「找不到解释器就不注册」
+
+`imageai_restore_baseline`（`CMakeLists.txt`，仍在 `IMAGEAI_WITH_ORT` 内）：跑脚本，`TIMEOUT 900`，
+`PASS_REGULAR_EXPRESSION "baseline: ok"`。它需要 275 MB 权重，所以**没下载权重的 checkout 直接
+不注册**（和两条预算测试同一个思路：条件不成立就不注册，而不是注册一条必然红的）。
+
+解释器这件事多花了一步：本机有两个 Python，CMake `find_package(Python3)` 选中的
+`D:\Python\install\python.exe` 既没有 numpy 也没有 onnxruntime，而 PATH 上的那个两个都有。
+第一版因此直接红在 `ModuleNotFoundError: No module named 'numpy'`——一条与权重无关的红。现在
+configure 阶段对候选解释器（先 `Python3_EXECUTABLE`，再 PATH 上的 `python3`/`python`）各跑一次
+`-c "import numpy, onnxruntime"`，取第一个能导入的；一个都没有就跳过并打出候选列表。脚本自身也
+把 ImportError 收成 `baseline: skipped (<解释器> cannot import …)` 退出码 3，避免手跑时只见 traceback。
+
+本机结果：`ctest` 7 条全绿，新增那条 19.21 s（275 MB 权重冷加载 + 6 次 320x320 推理），
+其余 6 条合计 0.93 s。
+
+### 28.4 仍未覆盖的部分
+
+- 这条用例只在有权重、有 numpy+onnxruntime 的机器上存在，CI 不会跑它——它是「本机能复核发布
+  决策」的工具，不是 CI 门。要让它进 CI，得让 CI 下载 275 MB 资产，代价与收益不成比例。
+- 阈值只覆盖 PSNR。§26.2 里「清晰图近似恒等」这句只有 `clean 45.90`（相对输入的 −53.10 dB 是
+  定义上的，不是退化）一行在看着，SSIM / 结构相似度没有进表。
+- 分块口径（§26.3 的 `worst 40 step, mean 0.886 step`）仍是手工测的，`imageai_compare --op restore`
+  能出这些数但没有断言；接缝的字节级断言靠的是 `restore-sharp3` 夹具（§27.2），真权重的接缝
+  没有阈值。
+

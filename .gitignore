@@ -22,10 +22,13 @@ models/
 !/model/LICENSE-swin2sr.txt
 resource/outImage/
 
-# fetched third-party drops: vendored, so a clone builds without network access.
-# tools/fetch_onnxruntime.ps1 still rewrites them when upgrading a provider.
-#third_party/onnxruntime/
-#third_party/onnxruntime-dml/
+# fetched third-party drops. The ONNX Runtime *binaries* are release assets now
+# (doc 28): only the headers, the licence texts and VERSION stay tracked, because
+# configure needs the first two and a full-directory ignore would drop them too.
+third_party/onnxruntime/*.dll
+third_party/onnxruntime/*.lib
+third_party/onnxruntime-dml/*.dll
+third_party/onnxruntime-dml/*.lib
 # Every other platform fetches its own tree at build time (doc/imageai-plan.md
 # §25.3); those trees carry a platform-suffixed name and are never tracked.
 third_party/onnxruntime-linux-*/

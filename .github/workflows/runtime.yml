@@ -1,0 +1,200 @@
+# Tag-triggered publishing of the ONNX Runtime binaries, so the repository does not
+# carry them.
+#
+# Why this exists: `third_party/onnxruntime{,-dml}` used to hold the Windows x64
+# dll/lib pair in git (about 45 MB of blobs that every clone keeps forever). They are
+# now release assets, and `third_party/runtime.conf` pins each one by sha256 and size.
+# `tools/fetch_onnxruntime.ps1` reads that file, so a build, a CI fetch and this job
+# all agree on one list: the pin decides whether the bytes are the runtime, and the
+# release tag only decides whether they were reachable.
+#
+# Headers, LICENSE and VERSION stay in the repository - they are text, `configure`
+# needs them, and they have no business being sequenced as assets.
+#
+# Flow this workflow enforces:
+#   1. runtime.conf lists, per provider, the release and the exact hash of each file,
+#   2. tag that state `runtime-v<N>` and push the tag,
+#   3. the bytes come from NuGet (the only source that publishes them under a stable
+#      name), are checked against the pin *before* they are uploaded, and are published
+#      with the asset names the pin already uses.
+#
+# The release is published, not a draft: a draft's assets answer 404 without a token,
+# and runtime.conf in the repository points at this release.
+name: Runtime
+
+on:
+  push:
+    tags: ["runtime-v*"]
+  # Republishing a tag whose push event produced no run, or after a runner-side
+  # failure. A tag that already has a release is skipped rather than overwritten.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing runtime tag to publish (for example runtime-v1)
+        required: true
+        type: string
+
+concurrency:
+  group: runtime-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RUNTIME_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  pack:
+    name: Pack the runtime binaries
+    runs-on: ubuntu-22.04
+    outputs:
+      exists: ${{ steps.check.outputs.exists }}
+    steps:
+      # A tag can move without the binaries changing. Republishing then is not a
+      # failure of anything, so the tag is checked first and every later step is
+      # guarded on it.
+      - name: Check whether this tag already has a release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${RUNTIME_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "${RUNTIME_TAG} already has a release; nothing to publish"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.exists == 'false'
+
+      # The script pulls from NuGet explicitly here: this job is what *proves* the
+      # pinned release can be rebuilt, so it must not read the release it is about to
+      # republish. The pin check inside the script fails the run if NuGet has served
+      # something else under 1.20.1.
+      - name: Fetch cpu
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        run: >
+          ./tools/fetch_onnxruntime.ps1 -Provider cpu -Platform win-x64
+          -Destination staging/cpu -Source nuget
+
+      - name: Fetch dml
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        run: >
+          ./tools/fetch_onnxruntime.ps1 -Provider dml -Platform win-x64
+          -Destination staging/dml -Source nuget -DmlVersion 1.15.2
+
+      # Asset names come from runtime.conf too, so the manifest a user reads and the
+      # file they download cannot drift apart.
+      - name: Stage the assets under their pinned names
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $section = $null
+          $count = 0
+          foreach ($raw in Get-Content third_party/runtime.conf) {
+            $line = $raw.Trim()
+            if ($line -match '^\[(.+)\]$') { $section = $Matches[1]; continue }
+            if ($line -match '^file\s*=\s*(\S+)\s+asset=(\S+)') {
+              $name = $Matches[1]
+              $asset = $Matches[2]
+              $src = Join-Path (Join-Path "staging" $section) $name
+              if (-not (Test-Path -LiteralPath $src)) {
+                throw "runtime.conf lists $name for ${section}, but staging/$section does not have it"
+              }
+              Copy-Item -LiteralPath $src -Destination (Join-Path "dist" $asset)
+              $count += 1
+            }
+          }
+          if ($count -ne 7) { throw "expected 7 pinned binaries, staged $count" }
+          Get-ChildItem dist | Select-Object Name, Length | Format-Table -AutoSize
+          Get-ChildItem dist | ForEach-Object {
+            "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Tee-Object -FilePath dist/SHA256SUMS.txt
+          # The sums file must not list itself.
+          (Get-Content dist/SHA256SUMS.txt) -notmatch 'SHA256SUMS' |
+            Set-Content dist/SHA256SUMS.txt -Encoding utf8
+
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.exists == 'false'
+        with:
+          name: runtime-assets
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish the runtime assets
+    needs: pack
+    if: needs.pack.outputs.exists == 'false'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify the assets
+        run: |
+          set -eu
+          expected=(
+            "onnxruntime-cpu-win-x64-1.20.1.dll"
+            "onnxruntime-cpu-win-x64-1.20.1.lib"
+            "onnxruntime_providers_shared-cpu-win-x64-1.20.1.dll"
+            "onnxruntime_providers_shared-cpu-win-x64-1.20.1.lib"
+            "onnxruntime-dml-win-x64-1.20.1.dll"
+            "onnxruntime-dml-win-x64-1.20.1.lib"
+            "DirectML-dml-win-x64-1.15.2.dll"
+          )
+          for file in "${expected[@]}"; do
+            if [ ! -f "dist/${file}" ]; then
+              echo "::error::missing runtime asset: ${file}"
+              ls -l dist
+              exit 1
+            fi
+          done
+          cat dist/SHA256SUMS.txt
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${RUNTIME_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "imageai-plugin runtime ${RUNTIME_TAG}" \
+            --notes "ONNX Runtime 运行库（不属于插件代码，故不在仓库里；仓库只留头文件与许可正文）。每个文件都是 NuGet \`microsoft.ml.onnxruntime(.directml)\` 1.20.1 win-x64 与 \`microsoft.ai.directml\` 1.15.2 的原样字节，\`third_party/runtime.conf\` 按 sha256 + 体积钉住。官方拉取方式：\`pwsh tools/fetch_onnxruntime.ps1\`。" \
+            --generate-notes \
+            dist/*
+
+  # Same reasoning as the other two workflows: this repository is driven through an
+  # API that can read issues but not workflow runs, so a failure has to be visible as
+  # an issue or it looks like "no run was created".
+  notify-failure:
+    name: Report a failed runtime run
+    needs: [pack, publish]
+    if: failure()
+    runs-on: ubuntu-22.04
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULTS: pack=${{ needs.pack.result }} publish=${{ needs.publish.result }}
+        run: |
+          title="Runtime ${RUNTIME_TAG} failed"
+          body="The runtime run for ${RUNTIME_TAG} failed: ${RUN_URL} (${RESULTS})"
+          existing=$(
+            gh issue list --repo "${GITHUB_REPOSITORY}" --state open \
+              --search "in:title \"${title}\"" --json number --jq '.[0].number // empty'
+          )
+          if [ -n "${existing}" ]; then
+            gh issue comment "${existing}" --repo "${GITHUB_REPOSITORY}" --body "${body}"
+          else
+            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${title}" --body "${body}"
+          fi

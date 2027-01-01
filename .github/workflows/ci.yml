@@ -94,6 +94,12 @@ jobs:
           restore-keys: |
             win-msvc-${{ matrix.variant }}-
 
+      - name: Fetch the ONNX Runtime
+        shell: pwsh
+        run: >-
+          ./tools/fetch_onnxruntime.ps1 -Provider ${{ matrix.variant }}
+          -Destination ${{ matrix.ort_dir }} -Source auto
+
       - name: Configure
         run: >
           cmake -S . -B build-${{ matrix.variant }}

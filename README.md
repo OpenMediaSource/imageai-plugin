@@ -24,16 +24,18 @@ model that crashes the sandbox cannot take the viewer down with it.
 | Warmup | `IvpAiConfig.warmup` runs one extra inference on a freshly created session (cost, not pixels) |
 | Matting / inpaint / segment / caption | reserved, not advertised |
 
-ONNX Runtime itself is vendored - `third_party/onnxruntime` (cpu) and
-`third_party/onnxruntime-dml` (DirectML), ~44 MB of DLLs, import libraries and
-headers, so a clone builds without touching the network. Every binary is declared
-`binary` in `.gitattributes`; `tools/fetch_onnxruntime.ps1` regenerates either
-tree when upgrading. A build pointed at a missing runtime (a stale
-`-DIMAGEAI_ORT_DIR`, or a tree deleted before configuring) links
-`backend_null.cpp` instead and
-stays deliberately inert: it advertises zero supported backends, so
-`IVP_OP_QUERY_MODELS` reports every model as unavailable with a reason and the
-host never offers an AI action that cannot run.
+ONNX Runtime is not in the repository: `third_party/onnxruntime` (cpu) and
+`third_party/onnxruntime-dml` (DirectML) carry only the headers and the licence
+texts, and the 7 binaries (~44 MB of DLLs and import libraries) are assets of the
+`runtime-v1` release, pinned by sha256 and size in `third_party/runtime.conf`.
+`tools/fetch_onnxruntime.ps1` downloads them - pinned release first, NuGet second,
+and the pin decides whether the bytes are accepted. A build pointed at a tree
+without its runtime (a fresh clone, a stale `-DIMAGEAI_ORT_DIR`, or a tree deleted
+before configuring) links `backend_null.cpp` when the headers are absent too; with
+headers but no DLL it links the real backend and stays deliberately inert at run
+time: it advertises zero supported backends, so `IVP_OP_QUERY_MODELS` reports every
+model as unavailable with a reason and the host never offers an AI action that
+cannot run. Configure prints a warning in that state.
 
 ## Layout
 
@@ -50,7 +52,7 @@ src/
   perf_registry.h/.cpp      IVP_OP_QUERY_PERF aggregates
   plugin_paths.h/.cpp       where models.conf and the runtime library live
 tests/ai_core_test.cpp      headless tests: manifest, tiling, perf, sha256, real inference
-tools/fetch_onnxruntime.ps1 regenerate third_party/onnxruntime{,-dml} from NuGet (-Provider cpu|dml)
+tools/fetch_onnxruntime.ps1 fetch the pinned runtime binaries (release-v1, NuGet fallback) into third_party/onnxruntime{,-dml}
 tools/fetch_models.ps1      download/copy the weights in models.conf and verify their sha256
 tools/make_test_model.py    generate the tiny ONNX fixtures used by the tests
 tools/ai_compare.cpp        real-photo diagnostics: PSNR/SSIM/MS-SSIM/GMSD, tiled-vs-whole, halo scan, all models, metric self-test
@@ -68,7 +70,8 @@ doc/imageai-plan.md         P0/P1/P2 plan, the SDK contract rationale and P0 sta
 ```bash
 git submodule update --init --recursive
 
-# ONNX Runtime (git-ignored, ~110 MB package -> headers + one runtime library)
+# ONNX Runtime binaries: assets of the runtime-v1 release, verified against
+# third_party/runtime.conf (headers and licences are already in the checkout)
 pwsh tools/fetch_onnxruntime.ps1            # win-x64 cpu, 1.20.1
 pwsh tools/fetch_onnxruntime.ps1 -Platform linux-x64
 pwsh tools/fetch_onnxruntime.ps1 -Provider dml   # third_party/onnxruntime-dml + DirectML.dll

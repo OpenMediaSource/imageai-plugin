@@ -43,9 +43,10 @@ add_subdirectory(${IMAGEAI_SDK_DIR} ${CMAKE_CURRENT_BINARY_DIR}/image-plugin-sdk
 # Optional on purpose: the registry, the tiling math and the wire protocol must
 # build and test on a machine that has no runtime, and every AI call then answers
 # IVP_STATUS_NOT_AVAILABLE instead of failing to link. Tools/fetch_onnxruntime.ps1
-# populates the default location. Only the win-x64 tree is vendored, so a clone
-# builds here with an engine out of the box; the other three platforms fetch
-# theirs at build time (doc/imageai-plan.md §25.3) and pass -DIMAGEAI_ORT_DIR.
+# populates the default location with the release assets (doc/imageai-plan.md §28);
+# the headers and the licence texts are what the repository itself carries. The
+# other three platforms fetch their trees at build time (§25.3) and pass
+# -DIMAGEAI_ORT_DIR.
 set(IMAGEAI_ORT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime"
     CACHE PATH "ONNX Runtime distribution (headers + runtime library)")
 if(IMAGEAI_ORT_DIR AND EXISTS "${IMAGEAI_ORT_DIR}/include/onnxruntime_cxx_api.h")
@@ -118,26 +119,34 @@ if(IMAGEAI_WITH_ORT)
         endif()
     endforeach()
 
-    if(IMAGEAI_RUNTIME_FILES)
-        # One helper for every target that has to find the runtime from its own
-        # directory: the plugin, the smoke test and the compare tool.
-        function(imageai_stage_runtime target)
-            foreach(_file IN LISTS IMAGEAI_RUNTIME_FILES)
-                add_custom_command(TARGET ${target} POST_BUILD
-                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                        "${_file}" "$<TARGET_FILE_DIR:${target}>"
-                    COMMENT "Staging the inference runtime next to ${target}"
-                    VERBATIM)
-            endforeach()
-        endfunction()
-    else()
+    # The tree ships without its binaries now (doc/imageai-plan.md §28): a clone has
+    # the headers and the pin but not onnxruntime.dll until the fetch script runs.
+    # Configure and the link both still succeed, because the plugin loads the runtime
+    # by name instead of linking an import library - so the miss would only surface at
+    # the first session. Say it here, where it is cheap to fix.
+    if(NOT EXISTS "${IMAGEAI_ORT_RUNTIME}")
         message(WARNING
-            "imageai: ${IMAGEAI_ORT_RUNTIME} is missing; the plugin will have no "
-            "runtime beside it at run time")
+            "imageai: ${IMAGEAI_ORT_DIR} has the headers but no "
+            "${IMAGEAI_ORT_RUNTIME}; the build will succeed and every AI call will "
+            "answer IVP_STATUS_NOT_AVAILABLE. Run tools/fetch_onnxruntime.ps1, then "
+            "reconfigure.")
     endif()
-    if(IMAGEAI_RUNTIME_FILES)
-        imageai_stage_runtime(imageai_plugin)
-    endif()
+
+    # One helper for every target that has to find the runtime from its own directory:
+    # the plugin, the smoke test and the compare tool. Defined even when the list is
+    # empty, because the call sites below also run on a tree that has the headers but
+    # not the DLL (a clone before tools/fetch_onnxruntime.ps1) - there an undefined
+    # command is a configure error, not the warning the block above just printed.
+    function(imageai_stage_runtime target)
+        foreach(_file IN LISTS IMAGEAI_RUNTIME_FILES)
+            add_custom_command(TARGET ${target} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${_file}" "$<TARGET_FILE_DIR:${target}>"
+                COMMENT "Staging the inference runtime next to ${target}"
+                VERBATIM)
+        endforeach()
+    endfunction()
+    imageai_stage_runtime(imageai_plugin)
 endif()
 
 # --- Headless unit tests ----------------------------------------------------

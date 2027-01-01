@@ -137,6 +137,16 @@ jobs:
           restore-keys: |
             win-msvc-${{ matrix.variant }}-
 
+      # The dll/lib pair is a release asset now: the checkout carries the headers, the
+      # licence text and the pin, not the binaries. This is the tag that ships them
+      # into the bundle, so a missing asset must fail here rather than produce a
+      # package with no runtime in it.
+      - name: Fetch the ONNX Runtime
+        shell: pwsh
+        run: >-
+          ./tools/fetch_onnxruntime.ps1 -Provider ${{ matrix.variant }}
+          -Destination ${{ matrix.ort_dir }} -Source auto
+
       - name: Configure
         run: >
           cmake -S . -B build-${{ matrix.variant }}

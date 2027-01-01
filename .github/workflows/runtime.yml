@@ -226,12 +226,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${RUNTIME_TAG}" \
+          set -o pipefail
+          # The failure is captured and echoed as an ::error:: annotation on purpose:
+          # this repository is driven from a client that can read issues and check-run
+          # annotations but not raw job logs, so a bare non-zero exit is undiagnosable.
+          if ! output=$(gh release create "${RUNTIME_TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
             --title "imageai-plugin runtime ${RUNTIME_TAG}" \
-            --notes "ONNX Runtime 运行库（不属于插件代码，故不在仓库里；仓库只留头文件与许可正文）。全部字节来自 NuGet \`microsoft.ml.onnxruntime\` / \`microsoft.ml.onnxruntime.directml\` 1.20.1 与 \`microsoft.ai.directml\` 1.15.2，覆盖 win-x64（cpu/dml）、win-arm64、linux-x64、linux-arm64，\`third_party/runtime.conf\` 按 sha256 + 体积逐个钉住。官方拉取方式：\`pwsh tools/fetch_onnxruntime.ps1\`（默认 win-x64 cpu；其它平台用 \`-Platform\` / \`-Provider\`）。" \
+            --notes "ONNX Runtime 运行库（不属于插件代码，故不在仓库里；仓库只留头文件与许可正文）。全部字节来自 NuGet \`microsoft.ml.onnxruntime\` / \`microsoft.ml.onnxruntime.directml\` 1.20.1 与 \`microsoft.ai.directml\` 1.15.2，覆盖 win-x64（cpu/dml）、win-arm64、linux-x64、linux-arm64，\`third_party/runtime.conf\` 按 sha256 + 体积逐个钉住。官方拉取方式：\`pwsh tools/fetch_onnxruntime.ps1\`。" \
             --generate-notes \
-            dist/*
+            dist/* 2>&1); then
+            printf '%s\n' "${output}"
+            flat=$(printf '%s' "${output}" | tr '\n' ' ' | cut -c1-900)
+            echo "::error title=gh release create failed::${flat}"
+            exit 1
+          fi
+          printf '%s\n' "${output}"
 
   # Same reasoning as the other two workflows: this repository is driven through an
   # API that can read issues but not workflow runs, so a failure has to be visible as

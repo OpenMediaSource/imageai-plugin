@@ -122,6 +122,12 @@ jobs:
     if: needs.gate.outputs.exists == 'false'
     runs-on: ubuntu-22.04
     steps:
+      # Checkout first, artifacts second: actions/checkout runs `git clean -ffdx` by
+      # default, which would delete the freshly downloaded `staging/` tree. (v1 of this
+      # workflow had them the other way round and the stage job died on a missing
+      # `staging/runtime-*` directory.)
+      - uses: actions/checkout@v4
+
       # merge-multiple stays false so each artifact keeps its directory name and the
       # section can be recovered from it.
       - uses: actions/download-artifact@v4
@@ -129,8 +135,6 @@ jobs:
           path: staging
           pattern: runtime-*
           merge-multiple: false
-
-      - uses: actions/checkout@v4
 
       # Asset names come from runtime.conf too, so the manifest a user reads and the
       # file they download cannot drift apart.
@@ -140,6 +144,9 @@ jobs:
           Set-StrictMode -Version Latest
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force dist | Out-Null
+          # Printed before the copy so a missing directory reads as "these are the
+          # sections that actually arrived" instead of one bare throw.
+          Get-ChildItem staging | Select-Object Name | Format-Table -AutoSize
           $section = $null
           $count = 0
           foreach ($raw in Get-Content third_party/runtime.conf) {

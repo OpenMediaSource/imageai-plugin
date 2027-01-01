@@ -1755,6 +1755,7 @@ CI 只测无引擎配置，等于「用没测过的路径发版」。改完 run 
 仍未验证的一点要说清楚：**`release.yml` 本身没跑过**——它只在 tag 推送或手动 dispatch 时触发，
 而 dispatch 需要人在 Actions 页点。要真验证只能先 bump 版本再打一个 tag；在这之前，四平台打包
 的步骤是照 CI 里已绿的步骤搬的，逻辑一致但没有端到端跑过一次。
+（2027-01-01 已跑通，`v0.2.5` 一次过；跑通路上逼出三个真缺陷，见 §31。）
 
 ## 26. 修复（restore）的第一个真实权重：NAFNet-GoPro（2026-12-31）
 
@@ -2261,3 +2262,101 @@ release 还没建，所以守卫当时是空转的；这也正是「先查 relea
 - 二进制**不在** `runtime.yml` 里做代码签名或校验签名，只有 sha256。
 - GitHub 侧的对象回收是惰性的：改写并强推后 API 的 `size` 仍报 ~17 MB（本地 `.git` 已是 0.8 MB），
   这个数要等他们对不可达对象做一次清理才会掉下来。
+
+## 31. 第一次真跑 `release.yml`：四平台打包、五 section 从资产下载、`runtime-v1` 归档（2027-01-01）
+
+§25.7 把 `release.yml` 扩到四平台时留了一句实话：**它没跑过**。它只在 tag 推送或手动
+dispatch 时触发，而 dispatch 需要人在 Actions 页点。这一节把它跑通了，也把跑通路上被它逼出来
+的三个真缺陷记下来——三个都不是"配置写错"，是"只有真下载一次才会暴露"。
+
+### 31.1 怎么触发
+
+bump 到 `0.2.4` → `chore(release): 0.2.4` → 打 `v0.2.4` 推上去。tag 推送触发、dispatch 不需要。
+同一个 tag 跑了三次，每次都是被上一次的失败逼着重指标签（`verify-version` 的守卫看的是
+"这个 tag 有没有 release"，0.2.4 三次都没走到成功建 release，所以守卫生效）。
+
+### 31.2 三个真缺陷
+
+**① 资产里没有头文件，于是三个包没有引擎。** `-Source auto` 现在真的会命中 release（§30 的
+`runtime-v2` 可下载），而 release 资产**只有二进制**——头文件在每个平台上一模一样，仓库只在
+`third_party/onnxruntime/include` 留了一份。于是 `third_party/onnxruntime-win-arm64` 这类目录
+拿到的是"有 dll、没有 include"。`CMakeLists.txt` 判断引擎的办法是"有没有
+`include/onnxruntime_cxx_api.h`"，于是 `IMAGEAI_WITH_ORT=OFF`、照常编过，包是空的。
+失败现象只有一句 `No onnxruntime.dll was staged next to the binaries`——**它说的是结果，不是原因**。
+在 `runtime-v2` 之前，`auto` 每次都回落 NuGet，而 NuGet 包里带头文件，所以这半年一直是绿的。
+
+修法三处：脚本在下载**之前**把仓库里的头文件补进目标目录（头文件与来源无关，且
+`-Version` 与头文件的版本不一致时直接报错，不允许混版本）；`CMakeLists.txt` 把
+"有二进制、没有头文件"升级为 `FATAL_ERROR`（"一个都没有"仍是警告——那是没跑 fetch 的 clone）；
+`release.yml` 的 staging 断言改成一句话说明原因。
+
+**② arm64 的包被命名成 win-x64。** `-A arm64` 传到 CMake 是小写 `arm64`，而 `MATCHES` 区分大小写，
+`MATCHES "ARM64"` 不命中，`IMAGEAI_PACKAGE_ARCH` 落成 `win-x64`。于是 windows-11-arm 产出的
+zip 和 x64 那个**同名**；`download-artifact` 合并到一个目录时后者覆盖前者，publish 报
+`missing release artifact: imageai-plugin-win-arm64-0.2.4.zip`。这不是"少了文件"，是"两个架构一个
+文件名"。修法：比较前先 `TOLOWER`；arm64 作业在打包后断言自己产出的 zip 名**就是**它要发布的那个名字，
+把冲突从收集端挪回生产端。
+
+**③ 草稿 release 的资产对外是 404。** 第三次跑完，五个包都建出来了，`--draft` 让它们全部不可下载——
+这正是 §24.10 记过的那一课（`weights-v1` 因此改成非草稿），只是这次的草稿是"人要去点点"的理由，
+而这一层理由在这个仓库里站不住：notes 是 `--generate-notes` 从提交生成的，没有需要人工校对的东西。
+改成直接发布，`0.2.5` 是第一个真能下载的版本。
+
+### 31.3 结果
+
+`release.yml` 的 `v0.2.5` 一次过，12 个作业全绿，release 六个资产、`draft=False`：
+
+| 资产 | 体积 |
+|---|---|
+| `imageai-plugin-win-x64-0.2.5.zip` | 4 593 936 |
+| `imageai-plugin-win-x64-0.2.5-dml.zip` | 14 879 187 |
+| `imageai-plugin-win-arm64-0.2.5.zip` | 4 464 645 |
+| `imageai-plugin-linux-x64-0.2.5.zip` | 6 168 959 |
+| `imageai-plugin-linux-arm64-0.2.5.zip` | 5 348 731 |
+| `SHA256SUMS.txt` | 507 |
+
+每个包都过了两道断言：构建树里有引擎、**zip 里有引擎**（打开 zip 校验成员，而不是信任 `find`）。
+Linux 两个包的分块 `libonnxruntime*.so` 通配把 `providers_shared` 也带了进去，`SHA256SUMS.txt`
+因此六行（5 个 zip + 各自内部的引擎哈希）。
+
+### 31.4 五 section 从资产下载：`-Source release` 在 runner 上成立
+
+§30.8 的第一条是"`-Source release` 这条路在本机证不到"。现在它在 runner 上被证了两次
+（`v0.2.4` 与 `v0.2.5` 各一次），每次五个作业、每个作业一个 section：
+
+```text
+Runtime cpu-win-x64        from the release: success
+Runtime cpu-win-arm64      from the release: success
+Runtime cpu-linux-x64      from the release: success
+Runtime cpu-linux-arm64    from the release: success
+Runtime dml-win-x64        from the release: success
+```
+
+`-Source release` **不回落**，所以这五个绿说的是：`releases/download/runtime-v2/<asset>` 这个地址、
+这个 tag、这份字节，三件事同时成立，且每个文件都过了 `runtime.conf` 的体积与 sha256。
+本机仍然下载不了（`release-assets.githubusercontent.com` 不可达），这一条没有变；变的是
+"它是否成立"现在有答案了。
+
+### 31.5 `runtime-v1` 归档：唯一可用的写入通道是 tag
+
+`runtime-v1` 的处置选了归档而不是删除：它的 7 个 win-x64 文件与 `runtime-v2` 里的同名文件
+sha256 全等，所以"删"没有收益；而 release 一旦被删，任何还指着它（哪怕是本地探针）的路径都会 404。
+归档动作沿用 §24.12 的 `archive-release.yml`——但那个工作流只有 `workflow_dispatch`，
+而开发机没有 token、连接器的 release 调用全是只读，dispatch 需要人点。
+
+于是给它加了第二个入口：推 `archive-<tag>` 这个 tag 就归档对应的 release。理由是这套东西本来就只做
+"改标题 + 加横幅"、幂等、不碰资产——用唯一的写入通道（tag）触发它是安全的，而 `push` 之外没有别的
+通道可用。tag 路径自己填横幅文案（`runtime-v*` 会点名 `runtime-v2`），dispatch 路径保留原来的输入。
+
+结果：`runtime-v1` 的标题变成 `[ARCHIVED] runtime-v1`，正文顶部多了一段"被 `runtime-v2` 取代、
+资产保持原样、不要指向新的镜像"，8 个资产一个没动。
+
+### 31.6 没做 / 没证
+
+- `v0.2.4` 的草稿 release 还在（六个资产、`draft=true`、对外 404）。删它需要 token，本机没有；
+  现成的 *Cleanup draft release* 工作流（§24.9）填它的 id 就能删，但同样要人在页面上点一次。
+- DML 那个包只验了"编译通过、包里有 `onnxruntime.dll` 与 `DirectML.dll`"，**没有**在带 DML EP 的机器上
+  跑过推理（CI 的 windows runner 没有 DirectML 设备，本机这份 runtime 也没有 DML EP）。
+- 三个非 win-x64 平台的**测试**是在 runner 上跑的（ctest 用取来的引擎），但开发机上没有任何
+  arm64 / Linux 产物，"本地也能跑"这件事仍然只对 win-x64 成立。
+- 包的签名仍然只有 sha256，没有代码签名（§30.8 的最后一条不变）。

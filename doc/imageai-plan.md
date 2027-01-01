@@ -2040,3 +2040,128 @@ seam     : within tolerance (worst 40 step vs --max-step 48)
 - DML 后端上的接缝没测（`nafnet-gopro` 清单只声明 cpu，见 §26.3）。
 - 分块接缝的绝对正确性只有 `restore-sharp3` 夹具那条字节级断言管（§27.2）；真权重这边是「阈值
   内」而不是「相同」，这是权重本身感受野为全局决定的，不是可以调掉的。
+
+## 30. 运行时库改走 release 资产，并从历史里删掉（2027-01-01）
+
+### 30.1 为什么动
+
+`third_party/onnxruntime{,-dml}` 把 ONNX Runtime 的 dll/lib 直接放在仓库里：7 个二进制、44.9 MB。
+git 永不丢弃 blob，所以这 44.9 MB 从此挂在每个 clone 上；`.git` 当时是 78.6 MB，也就是**一半以上
+是这 44.9 MB**（另一部分是 §24 之前的历史，已按 §24.7 处理过一次）。
+
+和权重的区别在于性质：权重是「某个模型的字节」，换一次就完；运行时库是**构建依赖**，每个 clone 都
+需要它。所以不能照 §24 只写一条 `url` 就完事，还必须保证「拿不到资产时仍然能构建」——否则离线机器
+连 configure 都过不去。
+
+### 30.2 什么留在仓库、什么走资产
+
+| 留在仓库（文本） | 走 `runtime-v1` 资产（二进制） |
+| --- | --- |
+| `include/*.h`（各 9 个）、`LICENSE`、`VERSION` | `onnxruntime.dll`、`onnxruntime.lib` |
+| `LICENSE-directml.txt`、`ThirdPartyNotices-directml.txt` | `onnxruntime_providers_shared.dll/.lib` |
+| | `onnxruntime-dml/onnxruntime.dll`、`.lib`、`DirectML.dll` |
+
+判断口径有三条：configure 要读的（头文件）留下；分发要有许可正文（两份 LICENSE + 通知）留下；
+`VERSION` 留着是因为它把「这棵树的来源」写在文件里，比 git log 更容易核对。真正的二进制一律走资产。
+
+资产名带平台与版本，因为一个 release 里同时有两套：
+
+```text
+onnxruntime-cpu-win-x64-1.20.1.dll              onnxruntime-cpu-win-x64-1.20.1.lib
+onnxruntime_providers_shared-cpu-win-x64-1.20.1.dll / .lib
+onnxruntime-dml-win-x64-1.20.1.dll              onnxruntime-dml-win-x64-1.20.1.lib
+DirectML-dml-win-x64-1.15.2.dll
+```
+
+### 30.3 `third_party/runtime.conf`：一个 pin 三处共用
+
+脚本、CI 的取运行时步骤、发布作业都读这一份，避免「脚本里的哈希」和「工作流里的哈希」各写一遍。
+
+```ini
+[cpu]
+release   = runtime-v1
+version   = 1.20.1
+nuget     = microsoft.ml.onnxruntime
+dir       = third_party/onnxruntime
+file      = onnxruntime.dll  asset=...  sha256=4cb41e89…  size=11569696
+...
+```
+
+体积与 sha256 都是双份判定：体积先判（读文件长度，几乎零成本，能抓截断与占位文件），sha256 定真伪。
+pin 值不是抄来的，是**先量入库的那一版**再写进来——所以它们同时是「当初 vendor 的是哪个字节」的记录。
+
+### 30.4 脚本的四种情况
+
+`-Source auto|release|nuget`（默认 auto）：
+
+1. `auto` 先打 pin 的 release 资产；命中且逐文件 sha256 相符 → 结束；
+2. 资产 404 / 半路失败 / 哈希不符 → 打印 `pinned asset not usable (…) - trying NuGet`，走 NuGet，
+   **最后仍要过同一条 pin**；
+3. `-Source release` 失败直接抛，不给回落（要的是「资产本身可用吗」这个答案）；
+4. `-Source nuget` 跳过资产，只做 NuGet + pin 校验（发布作业用它，才能证明 pin 可重建）。
+
+实测（`runtime-v1` 尚未发布时）：
+
+```text
+downloading https://github.com/.../releases/download/runtime-v1/onnxruntime-cpu-win-x64-1.20.1.dll
+pinned asset not usable (Response status code does not indicate success: 404 (Not Found).) - trying NuGet
+hashes match third_party/runtime.conf (runtime-v1)
+onnx runtime 1.20.1 (win-x64, cpu, from nuget) -> ...
+```
+
+拿到 cpu 的四个文件与入库版本**逐字节相同**——这顺带证明了当初 vendor 的来源就是 NuGet 1.20.1，
+不是某个改过的包。
+
+局限：只有 `win-x64` 进 pin（release 只发这一套）。`-Platform linux-x64` / `win-arm64` 仍是
+NuGet 直取、不校验，和 §25.3 的行为一致。
+
+### 30.5 `runtime.yml`
+
+与 `weights.yml` 同型：`runtime-v*` tag 触发（外加 `workflow_dispatch` 填 tag）→ `gh release view`
+守卫（已有 release 就什么都不做）→ `-Provider cpu` / `-Provider dml` 两次 `-Source nuget` 取字节 →
+按 `runtime.conf` 里 `asset=` 的名字 staging（并断言恰好 7 个，少一个就失败）→ `SHA256SUMS.txt` →
+发布（**published 而非 draft**，draft 的资产对无 token 的人返回 404，而清单指的就是它）→ 失败开 issue。
+
+这里故意用 `-Source nuget` 而不是 `auto`：这个作业存在的意义就是证明「pin 能从公开源重建」。
+
+### 30.6 顺手修掉的一个真 bug
+
+`imageai_stage_runtime` 原来定义在 `if(IMAGEAI_RUNTIME_FILES)` 里面，而调用点
+（`imageai_plugin`、`imageai_core_test`、`imageai_smoke`、`imageai_compare`）并不都在同一个守卫里。
+二进制入库时这个列表从不空，所以一直没暴露；一旦「有头文件、没有 DLL」——正是新常态（fresh clone
+没跑 fetch）——configure 直接死在 `Unknown CMake command "imageai_stage_runtime"`，
+而不是给出该给的提示。
+
+修法两处：函数无条件定义（空列表等于 no-op）；在 DLL 缺失时打一条 configure 警告，说明「会构建成功、
+但每个 AI 调用都会答 `IVP_STATUS_NOT_AVAILABLE`，跑 `tools/fetch_onnxruntime.ps1` 再重配」。
+
+实测两条路径：把 `include/` 单独拷成一个「只有头文件」的树去 configure → exit 0 + 那条警告；
+完整树 → 无警告，build 无新增告警，ctest 7/7。
+
+### 30.7 历史改写
+
+顺序（先备份再动历史）：
+
+1. `git bundle create … --all`（16.9 MB）落到仓库外，7 个二进制也拷一份到仓库外——`filter-branch`
+   结束时的 checkout 会把它们从工作区删掉；
+2. `git filter-branch --force --index-filter "git rm --cached --ignore-unmatch -- <7 个精确路径>"
+   --tag-name-filter cat -- --all`。**只删这 7 个路径、不删目录**：写成
+   `git rm -r third_party/onnxruntime` 会把头文件从全部历史里删掉，而 §30.2 说它们要留；
+3. 删 `refs/original/*`（9 个）→ `git reflog expire --expire=now --all` → `git gc --prune=now`；
+4. 验证：`git rev-list --all --objects` 对 7 条路径 0 命中、总对象 667 个、99 个提交仍在。
+
+结果：`.git` **78.6 MB → 0.8 MB**（-98.9%）。被重指的引用是 `main` 与 `v0.2.2`、`v0.2.3`、
+`weights-v1`、`weights-v4`（二进制入库那之后的所有提交）；`v0.2.0`、`v0.2.1` 的哈希不变，
+因为它们在 `47040ef` 之前。
+
+代价与后果：所有既有克隆都要 `git fetch --prune` 重取，旧 tag 必须先删再拉（否则本地 tag 仍指旧
+blob）。`weights-v2`/`weights-v3` 指向的提交也被重写，tag 再推一遍会触发 CI，但守卫会看到 release
+已存在而跳过（§24.13 的老结论）。
+
+### 30.8 没做 / 没证
+
+- `runtime.yml` 没有真正跑过（`runtime-v1` 这个 tag 还没推）。本机只证到「脚本两侧与 pin 一致」，
+  runner 上的 `pwsh` + NuGet 可达性属于未证部分——和 §24 第一次发权重时同一类风险。
+- `linux-x64` / `win-arm64` 的 ORT 仍由 CI 直取 NuGet，没进 pin；要进就得给 release 加跨平台资产。
+- 仓库若另有镜像（Gitee），需要同样的 force push，否则镜像仍带着这 44.9 MB。
+- 二进制**不在** `runtime.yml` 里做代码签名或校验签名，只有 sha256。

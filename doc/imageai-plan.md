@@ -1190,7 +1190,50 @@ imageai_compare --synth 3840x2160 --op denoise --model scunet-psnr --vram 1024 -
 2. **耗时随块数近似线性、且偏低**：块数 3.78×，总时长只有 3.15×，每块从 1.47 s 降到 1.23 s——4K 的块里边缘块多、而 1920×1080 的 135 块里带 halo 的整块占比更高。所以「面积 ×4 ≈ 时间 ×3.1」是这块权重的真实比例，§22.9 里夹具的 3.4× 果然不能外推。
 3. **这个幅面上本来就没有参照可选**：`2160` 不是 SCUNet 的 64 px 网格倍数（`2160 = 64×33 + 48`），整图遍会被 `align` 直接拒绝——所以 4K 上 `--no-whole` 不是「为了快」，而是**唯一能跑的方式**；代价是 4K 的接缝幅度（`worst` / `mean`）在这一节拿不到，只能引用 §24.10 的 1080p 两行。
 
-据此 §22.8 的第二条空缺改为「夹具层 + SCUNet 真权重层已测；注意力类权重（Swin2SR）在 4K 上的调度仍未测」，第三条（预算 → 耗时曲线）仍只有散点：固定画布 9.3 s / 16.8 s、SCUNet 199 s / 627.5 s，还没有一条把 `vram_mb` 与秒连起来的曲线。
+据此 §22.8 的第二条空缺改为「夹具层 + SCUNet 真权重层已测；注意力类权重（Swin2SR）在 4K 上的调度仍未测」，第三条（预算 → 耗时曲线）仍只有散点：固定画布 9.3 s / 16.8 s、SCUNet 199 s / 627.5 s，还没有一条把 `vram_mb` 与秒连起来的曲线。第三条在 §22.11 里补。
+
+### 22.11 预算 / 画布 → 耗时：一条曲线，和两个走不到的地方（2027-01-02）
+
+量的口径一次写清：同一张图（`tests/fixtures/photo320.ppm`，320×320）、`--no-whole`、CPU EP、**每行单独起进程**（免得进程内预热与降频把两个点混在一起），耗时取 `timing` 行的每块与总时长，峰值取 `peak` 行的 `tiled pass only` 工作集。三种量法：直接指定 tile（看面积的代价）、让预算自己挑 tile（看预算换到什么）、以及预算换不到的那些点。
+
+先看面积这一维（`--tile`）：
+
+| 权重 | canvas | 块数 | ms/块 | 总时长 | 峰值 |
+|---|---|---|---|---|---|
+| scunet-psnr | 192²（tile 128，清单值） | 9 | 1588 | 14.29 s | 331 MB |
+| scunet-psnr | 256²（tile 192） | 4 | 2046 | 8.18 s | 526 MB |
+| scunet-psnr | 320²（tile 256） | 4 | 3230 | 12.92 s | 617 MB |
+| nafnet-gopro | 80²（tile 48） | 49 | 93.6 | 4.59 s | 570 MB |
+| nafnet-gopro | 96²（tile 64） | 25 | 138.1 | 3.45 s | 570 MB |
+| nafnet-gopro | 128²（tile 96） | 16 | 223.8 | 3.58 s | 570 MB |
+| nafnet-gopro | 160²（tile 128，清单值） | 9 | 404.2 | 3.64 s | 570 MB |
+| nafnet-gopro | 192²（tile 160） | 4 | 513.9 | 2.06 s | 570 MB |
+
+读法三条。
+
+1. **每块时间按面积涨，但带着每块常数**。NAFNet 从 80² 到 192²（面积 5.76×）每块 93.6 → 513.9 ms（5.49×），线性到两位有效数字，斜率 13.8 µs/px、每块常数约 5 ms。SCUNet 不是：192² → 256² 面积 1.78× 而每块只有 1.29×，192² → 320² 面积 2.78× 而每块 2.03×；两段斜率 16.0 与 32.1 µs/px 的差别说明它不是一条干净的两参数直线，但**一份 0.6–1.0 s 的每块常数是确定的**——所以「canvas 减半、时间减半」对这块权重不成立。
+2. **细分块不等于省内存，这条比耗时更要紧**。同一份 NAFNet，canvas 从 192² 缩到 80²（面积 1/5.76），进程峰值 570 MB 一格没动；SCUNet 的峰值则确实随 canvas 涨（331 / 526 / 617 MB）。差别在权重与 arena 分块：NAFNet 是 275 MB 权重，激活都落在 arena 现有分块里，缩 canvas 不会还回去；SCUNet 只有 91 MB 权重，激活本来就占大头。也就是说 `vram_mb` 与 canvas 的关系**只在激活占大头时成立**，而这件事用 §24.8 那条命令量一次就知道，不必猜。
+3. **总时长不是单调的**。块数按 `ceil` 涨，每块又都要带 halo，浪费的面积随块变小按比例放大：NAFNet 在 160² 上 9 块 3.64 s，到 128² 的 16 块是 3.58 s，而 192² 的 4 块只有 2.06 s；SCUNet 的 256² 用 4 块 8.18 s，比清单值 192² 的 9 块 14.29 s 还快——清单里那个 tile 是质量与耗时的折中，不是耗时最省的角点。
+
+再看预算这一维（`--vram`，NAFNet，让它自己挑 tile）：
+
+| 预算 | 结果 | 块数 | ms/块 | 总时长 | 峰值 |
+|---|---|---|---|---|---|
+| 1024 MB | `fits`，canvas 160² | 9 | 349 | 3.14 s | 570 MB |
+| 800 MB | `128 -> 96`，canvas 128² | 16 | 218 | 3.49 s | 570 MB |
+| 600 MB | `128 -> 72`，canvas 104² | 25 | 156 | 3.90 s | 570 MB |
+| 500 MB | `128 -> 56`，canvas 88² | 36 | 129 | 4.64 s | 570 MB |
+| 400 MB | 拒绝：`allows 36x36`，8 px 网格上没有落点 | — | — | — | — |
+| 300 MB | 拒绝：`allows 3x3`，同上 | — | — | — | — |
+
+结论不好听但明确：**在这份权重上，预算是一次纯损失**。500 MB 把 9 块变 36 块、总时长 3.14 → 4.64 s（+48%），峰值 570 MB 一点没降。预算能提供的价值是「上限给定还能跑」和「别超额被拒」，不是「省时间」，对这类权重也不是「省内存」。
+
+两个走不到的地方都是结构性的，而且拒绝信息是准的：
+
+- **SCUNet 在 192² 以下没有下一档**。它在 64 px 网格上，canvas = tile + 2×halo，而 halo 在 tile ≤ 64 时被钳到 `(tile-1)/2` = 31，canvas 于是变成奇数 126，落不到 64 的倍数；tile 160 则是 224²，被 `RunTile` 按名字拒掉（`the tile pads to 224x224, which is not a multiple of the model's 64 px alignment; a canvas of 192x192 would be…`）。所以它对预算的下一次响应只能是 256²，也就是**往上**——任何低于约 200 MB 的预算都会被 `no smaller tile lands on that grid` 顶回来，那句话是真话，不是缺陷。
+- **NAFNet 在 canvas 88² 以下是空的**。400 MB 预算折成 canvas 36²，而 8 px 网格配 16 px halo，canvas ≤ 87 里没有落点；能落格的最小值是 tile 48（88²）。比它更小的预算不是「更小的块」，而是「跑不了」。
+
+对 §24.8 口径的影响：`vram_mb` 要在**这份权重会看到的最大 canvas** 上标定，并且要知道这个数被 arena 分块量化过——NAFNet 在 canvas 80²–192² 之间实测峰值都是同一个 570 MB，用小 canvas 的峰值去填清单会把余量填成假的乐观值。
 
 
 ## 23. P1-5② 动态形状真实权重：Swin2SR x2（E 项）
@@ -1462,6 +1505,8 @@ peak     : 707 MB working set, whole pass included (use --no-whole for the tile-
 两边峰值同量级（一次 224² 画布的会话代价），声明值留 45%–52% 余量：不要贴着实测值填，否则换一台机器上 ORT 的 arena 略大一点就变成 `OUT_OF_MEMORY`，而固定输入的权重连「缩块重试」这条退路都没有。Real-ESRGAN 由 2048 收紧到 1024，Swin2SR 的 1024 经测量证明够用、不改。
 
 尚未标定的：`denoise` 的 `vram_mb` 曾长期是估计值，现由 §24.10 的 SCUNet-PSNR 实测补上（tiled 峰值 422 MB）；测试夹具仍写 `vram_mb = 0`（不表态），那是刻意的。
+
+§22.11 的实测给这条口径补了一个反例，读清单的人要知道：峰值被 ORT 的 arena 分块量化过，所以同一个权重在不同 canvas 上可能读到同一个数——NAFNet 在 canvas 80² 到 192² 之间都是 570 MB。因此这个数要在**这份权重会看到的最大 canvas** 上取，拿最小 canvas 的读数填清单会把余量填成假的乐观值。
 
 ### 24.9 草稿 release 的收尾通道
 
@@ -2280,6 +2325,46 @@ release 还没建，所以守卫当时是空转的；这也正是「先查 relea
 - 二进制**不在** `runtime.yml` 里做代码签名或校验签名，只有 sha256。
 - GitHub 侧的对象回收是惰性的：改写并强推后 API 的 `size` 仍报 ~17 MB（本地 `.git` 已是 0.8 MB），
   这个数要等他们对不可达对象做一次清理才会掉下来。
+
+### 30.9 已有构建树的机器：一条 fetch 命令，与它的前因后果（2027-01-02）
+
+历史改写之后，这台机器上的三棵构建树还能跑，但那不是"运行时就位"，是**旧树里早已暂存的 DLL 还在**：`third_party/onnxruntime{,-dml}` 里只剩 `include/`、`LICENSE`、`VERSION`。所以一次干净 configure 立刻把这件事说出来：
+
+```text
+imageai: <...>/third_party/onnxruntime has the headers but no onnxruntime.dll;
+the build will succeed and every AI call will answer IVP_STATUS_NOT_AVAILABLE.
+Run tools/fetch_onnxruntime.ps1, then reconfigure.
+```
+
+这个警告是 §30.2 那次搬家的直接后果，也是它想要的形态：链接不会失败（插件按名字加载运行库），所以缺文件只会在第一次会话时以 `NOT_AVAILABLE` 出现——那是最贵的发现位置。
+
+补回来是一条命令（两个 provider 各一次，DML 那份是 `-Provider dml`）：
+
+```text
+> tools/fetch_onnxruntime.ps1
+downloading https://github.com/.../releases/download/runtime-v2/onnxruntime-cpu-win-x64-1.20.1.dll
+pinned asset not usable (由于目标计算机积极拒绝，无法连接。 (release-assets.githubusercontent.com:443)) - trying NuGet
+hashes match third_party/runtime.conf (runtime-v2)
+onnx runtime 1.20.1 (win-x64, cpu, from nuget) -> third_party/onnxruntime
+
+> tools/fetch_onnxruntime.ps1 -Provider dml
+pinned asset not usable (The SSL connection could not be established, see inner exception.) - trying NuGet
+hashes match third_party/runtime.conf (runtime-v2)
+onnx runtime 1.20.1 (win-x64, dml, from nuget) -> third_party/onnxruntime-dml
+```
+
+两条都是"资产不可达 → NuGet → 过同一条 pin"，与 §30.4 记的网络事实一致，也再次说明回落分支是必需的而不是兜底。
+
+**从零 configure 的回执**（新树 `build-clean-check`，不是复用旧树）：
+
+| 步骤 | 结果 |
+|---|---|
+| fetch 之前 | `has the headers but no onnxruntime.dll …` 警告 |
+| fetch 之后 `cmake -S . -B build-clean-check` | 警告消失，配置通过（14.0 s） |
+| `cmake --build … --config Release` | 插件、`imageai_core_test`、`imageai_compare`、`imageai_smoke` 全部产出并各自暂存运行库 |
+| `ctest -C Release` | **10/10 通过**，含 `imageai_restore_seam`（19.3 s）与 `imageai_restore_baseline`（22.3 s） |
+
+结论：现在"克隆 + 一条 fetch + configure"就是一条可用的路径，除仓库自带的脚本外不需要任何树外准备；反过来，**任何一次干净 configure 看到那条警告，答案就是跑脚本，不要以为是网络或版本问题**。
 
 ## 31. 第一次真跑 `release.yml`：四平台打包、五 section 从资产下载、`runtime-v1` 归档（2027-01-01）
 

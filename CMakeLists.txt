@@ -259,6 +259,17 @@ if(IMAGEAI_BUILD_TESTS)
             set_tests_properties(imageai_compare_no_whole PROPERTIES
                 ENVIRONMENT "IMAGEAI_MODELS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/models"
                 PASS_REGULAR_EXPRESSION "n/a \\(--no-whole\\)")
+            # `vram_mb` is calibrated by reading this line, so its disappearance or a
+            # change of scope wording has to break something. The assertion is the
+            # scope ("tiled pass only"), not the megabytes: a peak measured on a
+            # different machine is a different number, and a test that fixed it would
+            # be a test of this developer's RAM.
+            add_test(NAME imageai_compare_peak
+                COMMAND imageai_compare --synth 96x64 --op denoise --no-whole)
+            set_tests_properties(imageai_compare_peak PROPERTIES
+                ENVIRONMENT "IMAGEAI_MODELS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/models"
+                PASS_REGULAR_EXPRESSION
+                    "peak *: [0-9]+ MB working set, tiled pass only")
         else()
             message(STATUS "tests/models/models.conf is absent: skipping the "
                 "imageai_compare budget tests (run tools/make_test_model.py --out "

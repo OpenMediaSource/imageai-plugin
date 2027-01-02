@@ -70,6 +70,12 @@
 // be cut, `no fit` when the model cannot be shrunk at all - so which weights
 // survive a small card is one glance instead of one run per candidate.
 //
+// A single-model run also prints `peak`: this process's working-set high-water mark
+// with its scope in words. With `--no-whole` that is the tile cost and the manifest
+// line next to it says how much headroom `vram_mb` leaves; with the reference pass
+// included it is that pass, and the line says so rather than letting a whole-image
+// peak be copied into a per-tile estimate.
+//
 // --vram MB is the host's budget, and it caps the tile: the manifest's `vram_mb`
 // is the model's estimate at its own `tile`, so the activations scale with area and
 // a smaller budget yields a smaller tile. The plugin refuses a tile above that
@@ -102,6 +108,18 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <psapi.h>
+#endif
 
 #include "ai_backend.h"
 #include "ai_ops.h"
@@ -150,6 +168,40 @@ Image SynthImage(int width, int height)
         }
     }
     return image;
+}
+
+// The manifest's `vram_mb` is a measurement, not an inheritance, and the number
+// that belongs there is this process's peak working set from a tiled-only run.
+// Reading it from outside used to work - a PowerShell loop that started the tool,
+// refreshed the process object every 200 ms and kept the largest
+// `PeakWorkingSet64` - but that loop has to be written per machine, and its first
+// version reported 5 MB because the process object it polled was the snapshot
+// taken at start: a wrong number that still looks like a measurement. So the tool
+// reads its own high-water mark and prints it with the scope attached, because a
+// peak that includes the whole-image pass is not the tile cost.
+std::size_t PeakWorkingSetBytes()
+{
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) == 0)
+        return 0;
+    return static_cast<std::size_t>(counters.PeakWorkingSetSize);
+#elif defined(__linux__)
+    // VmHWM is the same high-water mark, in kB, and reading it costs one file.
+    std::ifstream status("/proc/self/status");
+    std::string key;
+    while (status >> key)
+    {
+        if (key != "VmHWM:")
+            continue;
+        std::size_t kilobytes = 0;
+        status >> kilobytes;
+        return kilobytes * 1024;
+    }
+    return 0;
+#else
+    return 0;
+#endif
 }
 
 // The input is either a file or, when `--synth` was given, the generated pattern.
@@ -1852,6 +1904,29 @@ int main(int argc, char** argv)
         std::printf("seam     : %s (worst %d step vs --max-step %d)\n",
             counts.worstStep <= options.maxStep ? "within tolerance" : "above tolerance",
             counts.worstStep, options.maxStep);
+
+    // The number `vram_mb` is calibrated from, printed with its scope attached: the
+    // high-water mark covers everything the process has done, so a run that also
+    // ran the whole-image pass is reporting that pass, not the tile cost. Only
+    // `--no-whole` gives a peak made of tiling alone - that is the one to copy.
+    const double peakMb = static_cast<double>(PeakWorkingSetBytes()) / (1024.0 * 1024.0);
+    if (peakMb > 0.0)
+    {
+        if (haveWhole)
+            std::printf("peak     : %.0f MB working set, whole pass included (use "
+                "--no-whole for the tile-only number that belongs in `vram_mb`)\n",
+                peakMb);
+        else if (model->vramBytes > 0)
+        {
+            const double declaredMb = static_cast<double>(model->vramBytes) / (1024.0 * 1024.0);
+            std::printf("peak     : %.0f MB working set, tiled pass only; the manifest "
+                "declares vram_mb %.0f MB, %.1fx that\n",
+                peakMb, declaredMb, declaredMb / peakMb);
+        }
+        else
+            std::printf("peak     : %.0f MB working set, tiled pass only (this manifest "
+                "declares no vram_mb)\n", peakMb);
+    }
 
     if (haveWhole && options.sigma > 0.0 && scale == 1)
         std::printf("psnr     : noisy %.2f dB -> result %.2f dB (vs clean)\n",

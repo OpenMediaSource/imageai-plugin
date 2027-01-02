@@ -1351,9 +1351,9 @@ url = https://github.com/OpenMediaSource/imageai-plugin/releases/download/weight
 - 新权重的 `tile / overlap / align / vram_mb` 必须来自实测（§22、§23 的口径），不允许先写估计值再「跑通了再说」；
 - 可选键 `receptive = global` 只给 `imageai_smoke` 看，插件不认识也不该认识（不进 `IvpAiModelInfo`）：它决定分块断言走逐字节还是容差（§23.6）。局部感受野的模型**不要**写这个键，否则接缝问题会被容差盖掉。
 - 1:1（`scale = 0`）权重没有「逐字节相同」这条退路，所以它的两个数要一起标，而且都用工具、不抄别人的：
-  - `vram_mb` 仍按 §24.8 只跑 tiled 测峰值（整图那一遍当参考，不当预算依据）；
+  - `vram_mb` 按 §24.8 只跑 tiled 测峰值，一条命令就够：`ai_compare --in <图> --op <op> --no-whole` 打印的 `peak` 行（`tiled pass only`）就是填进去的数，整图那一遍当参考、不当预算依据。填的是那个峰值留 45%–52% 余量，不是峰值本身；
   - 接缝用 `ai_compare --inset <halo>` 报 `worst` / `mean`，因为整图与分块的差异在 1:1 下永远非零，不带 `--inset` 时单块覆盖整图会把 padding 当成接缝（§24.14）；
-  - **不要在权重之间传 `vram_mb` 或 `tile`**：`scunet-psnr` 的 1024 / 128 / 32 是这台 CPU、这个 Swin-Conv 主干、这个 64 网格上的实测值，对下一个 1:1 权重既可能过紧也可能白留（§24.10、§24.13）。
+  - **不要在权重之间传 `vram_mb` 或 `tile`**：`scunet-psnr` 的 1024 / 128 / 32 是这台 CPU、这个 Swin-Conv 主干、这个 64 网格上的实测值，对下一个 1:1 权重既可能过紧也可能白留（§24.10、§24.13）。1024 从来不是默认值，是那四个权重各自测完再留余量的结果（707/673/422/570 MB 峰值 → 1024）。
 
 ### 24.6 主源与镜像：`url` 顺序回退
 
@@ -1436,7 +1436,23 @@ git filter-branch --force \
 
 §22.8/§23 的 `vram_mb` 是按「声明 tile 下整块占用」的口径填的估计值，其中 Swin2SR 的 760 MB 那次峰值含了整图 240² 那一遍，不是分块成本。这一轮把整图排除掉再测：让 **whole 不可能成立**，进程峰值就只能来自分块。
 
-方法：`Start-Process -PassThru` 起 `imageai_compare`，每 200 ms `$p.Refresh()` 后取 `PeakWorkingSet64` 的最大值——库里的进程对象不刷新就一直是启动时那份快照（第一次测出来 5 MB 就是这个坑）。
+方法：起 `imageai_compare` 并读它自己的 `peak` 行（2026-12-31 之前是外部轮询：`Start-Process -PassThru` 每 200 ms `$p.Refresh()` 后取 `PeakWorkingSet64` 的最大值——库里的进程对象不刷新就一直是启动时那份快照，第一次测出来 5 MB 就是这个坑）。现在一条命令就够，因为工具自己读自己的高水位（Windows 走 `GetProcessMemoryInfo` 的 `PeakWorkingSetSize`，Linux 走 `/proc/self/status` 的 `VmHWM`），并且把**口径**一起打出来——高水位是整个进程的历史最大值，跑了整图那一遍的运行量到的是整图，不是每块：
+
+```text
+imageai_compare --in <图> --op denoise --no-whole
+...
+timing   : 1 tile(s),     3.10 ms total (3.10 ms/tile)
+peak     : 23 MB working set, tiled pass only (this manifest declares no vram_mb)
+```
+
+带整图参照时同一行会改写口径而不是给一个会被误抄的数：
+
+```text
+peak     : 707 MB working set, whole pass included (use --no-whole for the tile-only
+           number that belongs in `vram_mb`)
+```
+
+清单里已经声明了 `vram_mb` 的权重，`--no-whole` 那行顺带把余量算出来（`the manifest declares vram_mb 64 MB, 3.3x that`），所以"这个值够不够"不用再手算。`imageai_compare_peak` 把这条行的**口径措辞**钉进 ctest：断言的是 `tiled pass only` 这句，不是兆字节数——峰值是这台机器的数，固定它等于固定开发机的内存。
 
 | 权重 | 输入 | 计划 | 峰值工作集 | 声明 `vram_mb` |
 |---|---|---|---|---|
@@ -1590,6 +1606,8 @@ GitHub 的 release 没有 archive 标志。归档的实际含义只有两条：*
 | `--inset N` | 只比内部，丢掉每边 N px 的边带。这条带子正是 tiler 自己那圈复制像素，所以取 `N = halo` 时剩下的差异才是接缝 |
 
 `--inset` 不是锦上添花，是纠错工具：单块覆盖整图时（128x128 输入、tile 128、canvas 192）`ai_compare` 报 `worst 19 step`，那不是接缝而是 padding——整图里只有一块，一条接缝都没有。带上 `--inset 32` 之后同一张图的内部差才可比。
+
+同一轮还补了**内存那条数**（2026-12-31）：单模型运行多打一行 `peak`，即进程工作集高水位，带整图时明说「含整图那一遍」。于是新增一个 1:1 权重要填的两个数来自同一条命令的两行——`--inset <halo> --max-step N --no-whole` 给出接缝与 `vram_mb` 的标定峰值（§24.8），不必再另起一个轮询脚本或抄上一个权重的 1024。
 
 **为什么没有加 128x128 的 ctest**（原计划项）：量完发现它测的是 padding 不是接缝（worst 19、mean 1.002，且只有一块），而 SCUNet 的 tile/halo 被 64 网格锁死（见 §24.10 末），没有第二个合法组合可以拿来做「坏 halo 应当失败」的反证——那样加出来的是一个不会失败的固定数字断言，只能证明代码没坏，不能证明接缝是好的。真要有门，得是 320 或 512 的图（每个 tile 的画布都落在图内，内部才有干净接缝），512 那一遍要 35 s 且需要 786 KB 的 PPM 进仓库、还要 91 MB 权重在场（CI 里没有），成本与收益不成比例。所以接缝这条证据留在 §24.10 的记录值上，`--max-step` 留给将来真的要门的时候用。
 

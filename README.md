@@ -232,6 +232,13 @@ alone says nothing:
   (`scunet-psnr` at 128x128: worst 19 step with one tile, worst 12 at 512x512 with
   sixteen).
 
+A run also prints `peak`: this process's working-set high-water mark with its
+scope in words. `--no-whole` is what makes it the tile cost - the number the
+manifest's `vram_mb` is calibrated from - and with a manifest that declares one,
+the line adds the headroom (`the manifest declares vram_mb 1024 MB, 2.4x that`).
+With the whole-image pass in the same run the line says so instead, because a
+whole-image peak is not a per-tile estimate.
+
 A super-resolution run also prints quality, because tiling correctness says
 nothing about whether the upscale is any good:
 

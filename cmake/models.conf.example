@@ -21,13 +21,15 @@
 ;              `tile` and the model, and this value is ignored (a caller that names
 ;              a halo which misses gets an error instead of a silently fixed run)
 ;   vram_mb    the plugin's own estimate at the default tile size. Measure it, do
-;              not inherit it: run a tiled-only pass at this tile and read the
-;              process peak (`ai_compare` on an image whose size is not on the
-;              canvas grid, so the whole pass is impossible). A 1:1 model needs one
-;              more number from the same run: `ai_compare --inset <halo>` reports
-;              the seam magnitude, because a 1:1 weight can never be byte exact and
-;              "differs" on its own says nothing. A 1:1 model measured at 1024 does
-;              not make the next one 1024 as well.
+;              not inherit it: run a tiled-only pass at this tile
+;              (`ai_compare --in <image> --op <op> --no-whole`) and copy the `peak`
+;              line it prints - the tool reads its own working-set high-water mark,
+;              and with --no-whole that peak is tiling alone. Leave the usual
+;              headroom on top of it rather than writing the peak itself. A 1:1 model
+;              needs one more number from the same run: `ai_compare --inset <halo>`
+;              reports the seam magnitude, because a 1:1 weight can never be byte
+;              exact and "differs" on its own says nothing. A 1:1 model measured at
+;              1024 does not make the next one 1024 as well.
 ;   align      optional; the padded canvas must be a multiple of this many pixels.
 ;              A dynamic-shape export can still insist on it (Swin2SR pads to its
 ;              8 px window and then un-patches at the size it was handed, so an
